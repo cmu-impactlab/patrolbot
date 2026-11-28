@@ -259,7 +259,7 @@ def test_base_state_without_joystick_does_not_cancel_reverse(rig):
     namespace = dict(Twist=twist, Bool=NS)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), namespace)
     joy = NS(_last_joy=None, _lidar_generation=None, pub=Mock(), manual_pub=Mock(),
-             get_clock=rig.node.get_clock)
+             get_clock=rig.node.get_clock, _takeover_pending=False, active=False, was_pub=False)
     joy._block_undock_input = partial(namespace['_block_undock_input'], joy)
     assert rig.runtime.reserve_reverse()
     assert rig.runtime.prepare_reverse(rig.hardware_goal) == ''

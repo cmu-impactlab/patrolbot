@@ -44,6 +44,7 @@ from patrolbot_bridge.safety_telemetry import (
     decode_fault_flags,
 )
 from patrolbot_bridge.scan_timing import compute_scan_stamp_ns, parse_laser_age
+from patrolbot_bridge.sonar_timing import sonar_age_ns
 from patrolbot_bridge.tuning_activation import ActivationCoordinator
 from patrolbot_bridge.tuning_backend import LifecycleBackend, RosParameterTransport
 from patrolbot_bridge.tuning_initialize import marker_path, RuntimeGuard
@@ -923,8 +924,8 @@ class PatrolBotBridge(Node):
         # AUX:SONAR=x,y;x,y;...|BATT=v,soc,cs,temp|FLAGS=flags,fault,stall,motors,estop
         #     |DOCK=state,phase,phase_name,active,attempts,rear_m,rear_usable,
         #           inhibited,inhibit_remaining_ms,profile_ok
-        # DOCK is emitted only by protocol 2 servers. Unknown sections are
-        # skipped, so this stays compatible in both directions.
+        # SONAR requires SONAR_AGE_MS from the paired SBC release. Legacy AUX
+        # still supplies other topics but cannot establish rear freshness.
         # Each section is parsed and published in isolation: a malformed or missing
         # section only skips its own topic and never affects the others or nav data.
         sections = {}
@@ -932,7 +933,9 @@ class PatrolBotBridge(Node):
             if '=' in part:
                 key, val = part.split('=', 1)
                 sections[key] = val
-        stamp = self.get_clock().now().to_msg()
+        now = time.monotonic()
+        receipt_clock = self.get_clock().now()
+        stamp = receipt_clock.to_msg()
         lidar_sections = [p[6:] for p in line[4:].split('|') if p.startswith('LIDAR=')]
         self._record_lidar_section(
             lidar_sections[0] if len(lidar_sections) == 1 else '', received_at
@@ -940,7 +943,17 @@ class PatrolBotBridge(Node):
 
         if 'SONAR' in sections:
             try:
-                self._publish_sonar(sections['SONAR'], stamp)
+                age_ns = sonar_age_ns(
+                    line, 0.0 if received_at is None else now - received_at
+                )
+                sonar_stamp = Time(nanoseconds=compute_scan_stamp_ns(
+                    receipt_clock.nanoseconds, age_ns
+                )).to_msg()
+                self._publish_sonar(sections['SONAR'], sonar_stamp)
+            except ValueError as error:
+                self.get_logger().warning(
+                    f'Dropping sonar: {error}.', throttle_duration_sec=10.0
+                )
             except Exception:
                 pass
                 # Record DOCK before publishing BATT even though BATT appears first on
@@ -1013,12 +1026,14 @@ class PatrolBotBridge(Node):
 
     def _publish_sonar(self, data, stamp):
         points = []
-        for pair in data.split(';'):
-            if not pair:
-                continue
+        for pair in data.split(';') if data else ():
             xy = pair.split(',')
-            if len(xy) >= 2:
-                points.append((float(xy[0]), float(xy[1]), 0.0))
+            if len(xy) != 2:
+                raise ValueError('malformed sonar point')
+            x, y = map(float, xy)
+            if not math.isfinite(x) or not math.isfinite(y):
+                raise ValueError('non-finite sonar point')
+            points.append((x, y, 0.0))
 
         msg = PointCloud2()
         msg.header.stamp = stamp

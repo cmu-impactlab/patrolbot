@@ -23,6 +23,7 @@ EXCLUDED = {
     'test_lidar_bridge.py',
     'test_map_runtime.py',
     'test_motor_power.py',
+    'test_sonar_bridge.py',
     # Opt-in native ROS / live-stack / Docker suites: never portable defaults.
     'test_deployed_odom_malformed.py',
     'test_fake_sbc_integration.py',
@@ -51,6 +52,7 @@ HARDWARE_TESTS = (
     'tests/scan_timing_test',
     'tests/lidar_power_test',
     'tests/encoder_capture_test',
+    'tests/sonar_telemetry_test',
 )
 
 

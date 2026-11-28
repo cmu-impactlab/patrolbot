@@ -873,7 +873,8 @@ class SafetyContractTest(unittest.TestCase):
         self.assertEqual(geometry['frame_id'], 'base_link')
         # The SBC drops readings at or beyond this range before emitting them.
         self.assertEqual(geometry['max_range_m'], 4.335)
-        self.assertIn('range >= 4335.0', SERVER_FILE.read_text(encoding='utf-8'))
+        sonar_telemetry = SERVER_FILE.with_name('sonar_telemetry.hpp')
+        self.assertIn('range >= 4335.0', sonar_telemetry.read_text(encoding='utf-8'))
         # base_link is what the bridge stamps the cloud with.
         self.assertIn(
             "msg.header.frame_id = 'base_link'",

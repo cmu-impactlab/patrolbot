@@ -126,3 +126,54 @@ def drive_intent(axes, buttons, deadzone):
 
     attempting = linear != 0.0 or angular != 0.0
     return attempting, linear, angular
+
+
+class NavigationCancelEvidence:
+    """Evidence for one action endpoint in one manual takeover generation.
+
+    Empty/headerless status arrays prove nothing about freshness. Only a
+    successful reply to our current cancel-all request proves an empty match;
+    known or returned goal UUIDs additionally need terminal status. UUIDs are
+    correlation keys, not authentication of a status publisher.
+    """
+
+    def __init__(self, active=()):
+        self.active = set(active)
+        self.required = set(active)
+        self.terminal = set()
+        self.accepted = False
+        self.requested = False
+        self.future = None
+        self.retry_at = float('-inf')
+
+    def status(self, message):
+        superseded = False
+        for item in message.status_list:
+            goal = bytes(item.goal_info.goal_id.uuid)
+            if item.status not in (4, 5, 6):
+                # Accepted/executing/canceling and unknown all retain the hold.
+                if goal not in self.required or goal in self.terminal:
+                    self.accepted = False
+                    superseded = True
+                self.active.add(goal)
+                self.required.add(goal)
+                self.terminal.discard(goal)
+            else:
+                self.active.discard(goal)
+                if self.requested:
+                    self.terminal.add(goal)
+                else:
+                    self.required.discard(goal)
+        return superseded
+
+    def cancel_reply(self, response):
+        # ERROR_REJECTED, UNKNOWN_GOAL_ID and GOAL_TERMINATED are not a
+        # successful cancel-all snapshot, regardless of cached empty status.
+        accepted = response.return_code == 0
+        goals = {bytes(info.goal_id.uuid) for info in response.goals_canceling}
+        self.required.update(goals)
+        self.accepted = accepted
+
+    @property
+    def complete(self):
+        return self.accepted and self.required <= self.terminal

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import math
 import sys
 from unittest.mock import patch
 from pathlib import Path
@@ -134,6 +135,40 @@ class StructuralTests(unittest.TestCase):
             self.assertEqual(len(result['overlays']['amcl']['geometry']['walls']),2)
             self.assertTrue(all(w['p90_range_residual_m']<.01 for w in result['overlays']['amcl']['geometry']['walls']))
             self.assertFalse(result['physical_acceptance'])
+
+    def test_moving_scan_separates_transport_delay_from_beam_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raster = self.room(directory)
+            pose_at_first_beam = [2.5, 2.5, 0.0]
+            laser = (0.037, 0.0, 0.0)
+            linear, angular = 0.22, 0.40
+            angle_min, angle_increment = -math.pi / 6, math.pi / 180
+
+            def pose_at(seconds):
+                return g.integrate(pose_at_first_beam, linear, angular, seconds)
+
+            def acquired_scan(beam_interval):
+                ranges = []
+                for index in range(121):
+                    x, y, yaw = g.compose(pose_at(index * beam_interval), laser)
+                    angle = yaw + angle_min + index * angle_increment
+                    hit = raster.raycast((x, y), angle, 10)
+                    self.assertEqual(hit['classification'], 'occupied')
+                    ranges.append(hit['distance'])
+                return {'angle_min': angle_min, 'angle_increment': angle_increment, 'ranges': ranges}
+
+            simultaneous = acquired_scan(0.0)
+            # An instantaneous scan needs the pose at acquisition, not receipt.
+            correctly_stamped = g.analyze(raster, simultaneous, pose_at(0), pose_at(0), laser)
+            stamped_at_receipt = g.analyze(raster, simultaneous, pose_at(.10), pose_at(.10), laser)
+            # Correcting the first-beam stamp alone does not deskew later beams.
+            spread_over_scan = acquired_scan(.05 / 120)
+            first_beam_pose = g.analyze(raster, spread_over_scan, pose_at(0), pose_at(0), laser)
+
+            self.assertLess(correctly_stamped['overlays']['amcl']['p90'], 1e-8)
+            for affected in (stamped_at_receipt, first_beam_pose):
+                self.assertGreater(affected['overlays']['amcl']['p90'], .005)
+                self.assertFalse(affected['physical_acceptance'])
 
     def test_scan_heading_error_fails_even_when_pose_yaws_equal(self):
         import math

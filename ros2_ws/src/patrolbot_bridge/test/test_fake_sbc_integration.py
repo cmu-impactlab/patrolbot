@@ -184,7 +184,7 @@ class FakeSbc:
             f'ODOM:{odom_x},{odom_y},{odom_th},0,0|LASER:{laser_field}'
             f'|LASER_AGE_MS:{laser_age}'
             f'|ODOM_EPOCH:{self.odom_epoch}{source}\n'
-            f'AUX:SONAR=|BATT=24.0,80,{charge_state},25.0|'
+            f'AUX:SONAR=|SONAR_AGE_MS=0|BATT=24.0,80,{charge_state},25.0|'
             f'FLAGS=0,0,0,{int(motors_enabled)},{int(estop_pressed)}|'
             f'DOCK={dock}|LIDAR={self.lidar_state},{int(self.lidar_supported)},'
             f'{self.lidar_scan_age_ms}\n'

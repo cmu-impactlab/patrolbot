@@ -23,8 +23,40 @@ about 25 Hz, so operational checks accept the 20–25 Hz range.
 **Incoming from main PC:**
 ```
 ODOM:x,y,th,vx,vth|LASER:r1,r2,...,rN\n
-AUX:SONAR=x,y;...|BATT=volt,soc,chargeState,temp|FLAGS=flags,fault,stall,motors,estop\n
+AUX:SONAR=x,y;...|SONAR_AGE_MS=age|BATT=volt,soc,chargeState,temp|FLAGS=flags,fault,stall,motors,estop\n
 ```
+
+Rear sonar freshness requires a paired SBC server and Pi bridge release. The
+server validates every mapped rear acquisition under the robot lock and reports
+the oldest age. The tracked target profile requires indices 11/12/13, each at
+most 500 ms old; this change does not commission coverage or change that profile.
+Fresh readings at or above the existing 4335 mm no-echo threshold produce
+`SONAR=|SONAR_AGE_MS=age` (a valid empty cloud). Missing, invalid or stale rear
+acquisitions omit `SONAR` and emit `SONAR_AGE_MS=-1`; battery/flags still flow.
+Near-field echoes remain points, including below the profile's 0.20 m reliable
+floor; an empty cloud is never substituted for them.
+
+The updated bridge requires one valid age field, adds local queue age, rejects
+totals above 500 ms and subtracts that age from the cloud stamp. A cached
+`DOCK.rear_usable` flag is not acquisition evidence. TCP transit and upstream
+buffering delay remain unmeasured, so this is not a hard end-to-end age bound.
+
+Mixed releases: a new bridge with an old SBC withholds `/sonar`, while other AUX
+topics continue. With the tracked enabled sonar source and 0.5 s timeout,
+Collision Monitor holds **all navigation output** on missing/stale sonar. A new
+SBC with an old bridge omits unavailable sonar safely, but the old bridge still
+arrival-stamps accepted readings: it can add another 0.5 s consumer timeout
+after SBC expiry. Both components are required for acquisition-age enforcement;
+mixed versions are not full acceptance. Upgrade both during a maintenance hold.
+
+The watchdog directly watches scan/odom and hardware/battery state, not sonar.
+Collision Monitor checks the cloud header stamp even for an empty cloud; its
+`stop_pub_timeout` (default 1 s) eventually silences repeated zero output, rather
+than resuming movement. This protects its navigation path; it does not add sonar
+protection to manual paths that bypass it. Hardware undock retains its separate
+rear checker. No deployment or physical coverage acceptance follows from the
+offline tests.
+
 Publishes:
 - `/odom` (`nav_msgs/Odometry`) — robot pose and twist
 - `/scan` (`sensor_msgs/LaserScan`, sensor-data BEST_EFFORT QoS) — SICK LMS-200

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from geometry_msgs.msg import Twist
 from lifecycle_msgs.msg import Transition
@@ -136,23 +137,29 @@ class CollisionHarness(Node):
         deadline = time.monotonic() + timeout
         assert wait_until(lambda: all(self.graph().values()), timeout=timeout), (
             'Collision Monitor graph not ready', self.graph())
-        # Twist has no command ID: a unique clear velocity acknowledges the last
-        # probe on the ordered command/output streams before any fault is applied.
+        # A uniquely tagged clear velocity proves command flow before a fault.
+        # A late reply can acknowledge any probe from this precondition window.
+        pending_probes = {}
+        start = len(self.outputs)
+
+        def latest_ack():
+            with self.lock:
+                return max((
+                    source for message, source in zip(
+                        self.outputs[start:], self.output_sources[start:])
+                    if (velocity := (message.linear.x, message.angular.z)) in pending_probes
+                    and source >= pending_probes[velocity]
+                ), default=0)
+
         while time.monotonic() < deadline:
             angular = 0.123 + (self.sequence + 1) * 0.000001
-            self.probes.add((0.037, angular))
-            count, _ = self.publish_command(0.037, angular, 'precondition')
-            if wait_until(lambda: any(
-                    (m.linear.x, m.angular.z) == (0.037, angular)
-                    for m in self.outputs[count:]),
-                    timeout=min(0.1, max(0, deadline - time.monotonic()))):
+            velocity = (0.037, angular)
+            self.probes.add(velocity)
+            _, published_ns = self.publish_command(0.037, angular, 'precondition')
+            pending_probes[velocity] = published_ns
+            if wait_until(latest_ack, timeout=min(0.1, max(0, deadline - time.monotonic()))):
                 self.record('precondition-ready', graph=self.graph())
-                with self.lock:
-                    self.ack_source = max(
-                        source for m, source in zip(
-                            self.outputs[count:], self.output_sources[count:])
-                        if (m.linear.x, m.angular.z) == (0.037, angular))
-                assert self.ack_source > 0, 'DDS output source timestamp unavailable'
+                self.ack_source = latest_ack()
                 return
         raise AssertionError('Collision Monitor clear nonzero precondition timed out')
 
@@ -218,6 +225,31 @@ class CollisionHarness(Node):
                  production_seconds=(source_ns - published_ns) / 1e9,
                  graph=self.graph()))
         return message
+
+
+def test_clear_precondition_accepts_reply_to_previous_probe():
+    harness = SimpleNamespace(
+        set_world=lambda: None, record=lambda *args, **kwargs: None,
+        graph=lambda: {'command': 1, 'scan': 1, 'sonar': 1, 'output': 1},
+        outputs=[], output_sources=[], ack_source=0, probes=set(),
+        lock=threading.RLock(), sequence=0,
+    )
+    sent = []
+
+    def publish(linear, angular, phase):
+        harness.sequence += 1
+        sent.append((linear, angular))
+        if len(sent) == 2:  # Deliver the first probe after its short poll window.
+            output = Twist()
+            output.linear.x, output.angular.z = sent[0]
+            harness.outputs.append(output)
+            harness.output_sources.append(2)
+        return len(harness.outputs), harness.sequence
+
+    harness.publish_command = publish
+    CollisionHarness.clear_precondition(harness, timeout=1)
+    assert len(sent) == 2
+    assert harness.ack_source == 2
 
 
 @pytest.fixture(scope='module')

@@ -113,9 +113,17 @@ def transition_allowed(current: str, target: str) -> bool:
 def validate_goal(distance: float, speed: float, validation_mode: bool) -> List[str]:
     """Return hard-cap violations without silently clamping a motion request."""
     failures = []
-    if distance <= 0.0 or distance > HARD_MAX_DISTANCE + FLOAT32_BOUNDARY_EPSILON:
+    if (
+        not math.isfinite(distance)
+        or distance <= 0.0
+        or distance > HARD_MAX_DISTANCE + FLOAT32_BOUNDARY_EPSILON
+    ):
         failures.append(f'reverse distance outside (0.0, {HARD_MAX_DISTANCE:.2f}] m')
-    if speed <= 0.0 or speed > HARD_MAX_SPEED + FLOAT32_BOUNDARY_EPSILON:
+    if (
+        not math.isfinite(speed)
+        or speed <= 0.0
+        or speed > HARD_MAX_SPEED + FLOAT32_BOUNDARY_EPSILON
+    ):
         failures.append(f'reverse speed outside (0.0, {HARD_MAX_SPEED:.2f}] m/s')
     if validation_mode and distance > VALIDATION_MAX_DISTANCE + FLOAT32_BOUNDARY_EPSILON:
         failures.append('validation reverse distance exceeds 0.10 m')

@@ -12,10 +12,10 @@ SOURCES = patrolbot_server.cpp protocol.cpp undock.cpp
 PROBE = patrolbot_commission_probe
 PROBE_SOURCES = patrolbot_commission_probe.cpp
 
-HEADERS = protocol.hpp undock.hpp scan_timing.hpp lidar_power.hpp encoder_capture.hpp manual_turn_scan.hpp sip_odometry.hpp
+HEADERS = protocol.hpp undock.hpp scan_timing.hpp lidar_power.hpp encoder_capture.hpp manual_turn_scan.hpp sip_odometry.hpp sonar_telemetry.hpp
 
 # Portable tests do not link ARIA.
-TESTS = tests/protocol_test tests/undock_test tests/scan_timing_test tests/lidar_power_test tests/encoder_capture_test
+TESTS = tests/sonar_telemetry_test tests/protocol_test tests/undock_test tests/scan_timing_test tests/lidar_power_test tests/encoder_capture_test
 ARIA_TEST = tests/sip_odometry_test
 
 .PHONY: all clean test test-aria probe
@@ -29,6 +29,9 @@ $(TARGET): $(SOURCES) $(HEADERS)
 
 $(PROBE): $(PROBE_SOURCES)
 	$(CXX) $(CXXFLAGS) $(ARIA_CXXFLAGS) $(PROBE_SOURCES) -o $@ $(ARIA_LDFLAGS) $(ARIA_LIBS)
+
+tests/sonar_telemetry_test: tests/sonar_telemetry_test.cpp sonar_telemetry.hpp undock.cpp undock.hpp
+	$(CXX) $(CXXFLAGS) $< undock.cpp -o $@
 
 tests/protocol_test: tests/protocol_test.cpp protocol.cpp undock.cpp $(HEADERS)
 	$(CXX) $(CXXFLAGS) tests/protocol_test.cpp protocol.cpp undock.cpp -o $@
@@ -52,6 +55,7 @@ test-aria: $(ARIA_TEST)
 	./$(ARIA_TEST)
 
 test: $(TESTS)
+	./tests/sonar_telemetry_test
 	./tests/protocol_test
 	./tests/undock_test
 	./tests/scan_timing_test

@@ -28,6 +28,7 @@
 #include "scan_timing.hpp"
 #include "lidar_power.hpp"
 #include "sip_odometry.hpp"
+#include "sonar_telemetry.hpp"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -424,7 +425,9 @@ patrolbot::RearSonarStatus readRearSonar(
     if (index < 0 || index >= sonar_count) continue;
     ArSensorReading* reading = robot->getSonarReading(index);
     if (reading == NULL) continue;
-    if (reading->getTimeTaken().mSecSince() > profile.rear_sonar_fresh_ms) {
+    if (!patrolbot::sonarAcquisitionValid(reading->getTimeTaken().mSecSince(),
+                                        reading->getRange(),
+                                        profile.rear_sonar_fresh_ms)) {
       continue;
     }
     ++fresh;
@@ -1496,26 +1499,11 @@ int main(int argc, char** argv) {
       if (++auxCounter >= auxInterval) {
         auxCounter = 0;
         robot.lock();
-        // Emit SONAR every AUX cycle, including an empty field for a fresh clear scan.
-        telemetry << "AUX:SONAR=";
-        bool firstSonar = true;
-        const int numSonar = robot.getNumSonar();
-        for (int i = 0; i < numSonar; ++i) {
-          ArSensorReading* reading = robot.getSonarReading(i);
-          if (!reading) continue;
-          const double range = reading->getRange();
-          if (range >= 4335.0) continue;
-          const double local_x =
-              reading->getSensorX() + range * reading->getSensorDX();
-          const double local_y =
-              reading->getSensorY() + range * reading->getSensorDY();
-          if (!firstSonar) telemetry << ";";
-          telemetry << (local_x / 1000.0) << "," << (local_y / 1000.0);
-          firstSonar = false;
-        }
+        telemetry << "AUX:";
+        patrolbot::appendRearSonar(telemetry, robot, profile);
         const double soc = robot.haveStateOfCharge()
                                ? robot.getStateOfCharge() : -1.0;
-        telemetry << "|BATT=" << robot.getRealBatteryVoltageNow() << ","
+        telemetry << "BATT=" << robot.getRealBatteryVoltageNow() << ","
                   << soc << "," << robot.getChargeState() << ","
                   << static_cast<int>(robot.getTemperature());
         telemetry << "|FLAGS=" << robot.getFlags() << ","

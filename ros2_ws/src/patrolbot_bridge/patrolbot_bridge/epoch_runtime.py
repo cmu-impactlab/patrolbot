@@ -443,7 +443,7 @@ class EpochRuntime(MapRuntimeMixin):
                         <= (self.node.get_clock().now().nanoseconds - self.stamp_ns(message)) / 1e9
                         <= 1.0
                     ):
-                        raise ValueError('localization scan is stale or future dated')
+                        raise ValueError('AMCL pose timestamp is stale or future dated')
                     if origin != self.guard.epoch:
                         raise ValueError('odometry origin mismatch')
                     end = self._odom_history.at(self.stamp_ns(message), self.guard.epoch)

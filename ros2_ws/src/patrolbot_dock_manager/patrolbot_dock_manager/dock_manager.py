@@ -24,6 +24,7 @@ from uuid import uuid4
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
+from patrolbot_bridge.pose_innovation import valid_planar_covariance
 from patrolbot_dock_manager.contracts import (
     automatic_docking_allowed,
     DOCK_DOCKED_CONFIRMED,
@@ -1132,6 +1133,8 @@ class DockManager(Node):
         degenerate = not planar_covariance_usable(covariance[0], covariance[7], covariance[35])
         override_engaged = self._degenerate_localization_override_engaged(pose)
         if degenerate and not override_engaged:
+            return False, False
+        if not degenerate and not valid_planar_covariance(covariance):
             return False, False
         if override_engaged:
             self.get_logger().warning(

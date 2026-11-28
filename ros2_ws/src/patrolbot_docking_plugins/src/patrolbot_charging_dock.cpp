@@ -1,5 +1,6 @@
 #include "patrolbot_docking_plugins/patrolbot_charging_dock.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <random>
@@ -51,6 +52,8 @@ void PatrolBotChargingDock::cleanup()
   std::scoped_lock lock(mutex_);
   release_pending_ = false;
   release_future_ = {};
+  state_received_ = false;
+  battery_received_ = false;
   release_client_.reset();
   battery_sub_.reset();
   state_sub_.reset();
@@ -122,10 +125,21 @@ void PatrolBotChargingDock::batteryCallback(
 
 bool PatrolBotChargingDock::telemetryFreshLocked(const rclcpp::Time & now) const
 {
-  return state_received_ && battery_received_ && state_.link_connected &&
-         state_.hardware_state_valid &&
-         (now - state_received_at_).seconds() <= telemetry_timeout_ &&
-         (now - battery_received_at_).seconds() <= telemetry_timeout_;
+  if (!state_received_ || !battery_received_ || !state_.link_connected ||
+    !state_.hardware_state_valid || state_.header.stamp.sec < 0 ||
+    state_.header.stamp.nanosec >= 1000000000u)
+  {
+    return false;
+  }
+  const auto state_age = (now - state_received_at_).seconds();
+  const auto battery_age = (now - battery_received_at_).seconds();
+  const auto stamp_age =
+    (now - rclcpp::Time(state_.header.stamp, now.get_clock_type())).seconds();
+  return state_age >= 0.0 && state_age <= telemetry_timeout_ &&
+         battery_age >= 0.0 && battery_age <= telemetry_timeout_ &&
+         stamp_age >= 0.0 && stamp_age <= telemetry_timeout_ &&
+         std::isfinite(state_.telemetry_age) && state_.telemetry_age >= 0.0 &&
+         state_.telemetry_age + std::max(state_age, stamp_age) <= telemetry_timeout_;
 }
 
 bool PatrolBotChargingDock::isDocked()
@@ -171,8 +185,11 @@ bool PatrolBotChargingDock::disableCharging()
   }
 
   if (release_pending_) {
-    if ((now - release_started_at_).seconds() > release_timeout_) {
-      RCLCPP_ERROR(node_->get_logger(), "dock release request timed out");
+    const auto release_age = (now - release_started_at_).seconds();
+    if (state_.session_generation != release_session_ ||
+      release_age < 0.0 || release_age > release_timeout_)
+    {
+      RCLCPP_ERROR(node_->get_logger(), "dock release request expired or session changed");
       release_pending_ = false;
       release_future_ = {};
       return false;

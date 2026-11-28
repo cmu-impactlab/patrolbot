@@ -47,6 +47,11 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_charge_state test/test_charge_state.cpp)
   target_include_directories(test_charge_state PRIVATE include)
+  ament_add_gtest(test_charging_evidence test/test_charging_evidence.cpp)
+  target_link_libraries(test_charging_evidence patrolbot_charging_dock)
+  ament_target_dependencies(test_charging_evidence
+    geometry_msgs opennav_docking_core patrolbot_interfaces rclcpp
+    rclcpp_lifecycle sensor_msgs tf2_geometry_msgs)
 endif()
 
 ament_export_include_directories(include)

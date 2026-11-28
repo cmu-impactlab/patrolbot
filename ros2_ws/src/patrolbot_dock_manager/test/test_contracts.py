@@ -229,6 +229,13 @@ def test_out_of_range_goals_are_rejected_not_clamped(distance, speed):
     assert validate_goal(distance, speed, False) != []
 
 
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf')])
+@pytest.mark.parametrize('validation_mode', [False, True])
+def test_nonfinite_goals_are_rejected(bad, validation_mode):
+    assert validate_goal(bad, 0.05, validation_mode)
+    assert validate_goal(0.10, bad, validation_mode)
+
+
 def test_boundary_goals_are_admitted():
     assert validate_goal(HARD_MAX_DISTANCE, HARD_MAX_SPEED, False) == []
 

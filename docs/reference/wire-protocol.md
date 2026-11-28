@@ -65,12 +65,13 @@ A line missing either the `|` separator or either section label is rejected as m
 ### `AUX` — auxiliary telemetry
 
 ```text
-AUX:SONAR=x,y;x,y;...|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,motors,estop|DOCK=...
+AUX:SONAR=x,y;x,y;...|SONAR_AGE_MS=age|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,motors,estop|DOCK=...
 ```
 
 | Section | Fields | Publishes |
 |---|---|---|
-| `SONAR` | `x,y` pairs separated by `;` | `/sonar` (`sensor_msgs/msg/PointCloud2`, BEST_EFFORT) |
+| `SONAR` | `x,y` pairs separated by `;`; empty for fresh no-echo data | `/sonar` (`sensor_msgs/msg/PointCloud2`, BEST_EFFORT) |
+| `SONAR_AGE_MS` | Age of the oldest mapped rear reading, in ms; `-1` if unavailable (with `SONAR` omitted) | Acquisition stamp on `/sonar` |
 | `BATT` | volts, state of charge, charge state, temperature | `/battery` (`sensor_msgs/msg/BatteryState`) |
 | `FLAGS` | flags, fault, stall, motors enabled, E-stop pressed | `/diagnostics` |
 | `DOCK` | 10 fields, see below | `/patrolbot/base_state`, `/patrolbot/dock_readiness` |
@@ -80,8 +81,9 @@ AUX:SONAR=x,y;x,y;...|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,m
 `state`, `phase`, `phase_name`, `active`, `attempts`, `rear_range_m`, `rear_usable`,
 `inhibited`, `inhibit_remaining_ms`, `profile_ok`
 
-`DOCK` is emitted only by protocol 2 servers. Unknown sections are skipped in both directions,
-so the two halves stay compatible across versions.
+`DOCK` is emitted only by protocol 2 servers. Unknown sections are skipped.
+The new bridge requires sonar age metadata before publishing a cloud. A legacy
+SBC still supplies other telemetry, but Nav2 holds when its sonar source times out.
 
 !!! info "Sections are parsed in isolation"
     Each `AUX` section is parsed and published independently. A malformed or missing section

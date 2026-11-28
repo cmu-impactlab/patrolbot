@@ -1222,11 +1222,20 @@ def test_stationary_retry_tuning_unknown_is_latched(runtime, phase, failure):
     session = runtime.begin_session()
     runtime.announce(session, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
     runtime.maps.stage = 'idle'  # remove the failed-map fence to test epoch dispatch too
-    mutation_calls = {name: len(c.calls) for name, c in runtime.node.clients.items()}
+    # A read-only readiness poll may run without releasing the mutation hold.
+    readiness_clients = (runtime._navigation_idle, runtime._tf_readiness)
+    mutation_clients = {
+        name: client for name, client in runtime.node.clients.items()
+        if client not in readiness_clients
+    }
+    mutation_calls = {name: len(client.calls) for name, client in mutation_clients.items()}
+    idle_calls = len(runtime._navigation_idle.calls)
+    runtime._navigation_probe_at = float('-inf')
     for _ in range(5):
         runtime.tick()
+    assert len(runtime._navigation_idle.calls) > idle_calls
     assert calls == [phase == 'reserve']
-    assert mutation_calls == {name: len(c.calls) for name, c in runtime.node.clients.items()}
+    assert mutation_calls == {name: len(client.calls) for name, client in mutation_clients.items()}
     refused(runtime, new_request(runtime), 'mutation unresolved')
     assert runtime._tuning_gate_outcome_unknown and not runtime.commands_allowed
 

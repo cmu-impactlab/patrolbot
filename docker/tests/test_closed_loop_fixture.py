@@ -11,6 +11,9 @@ import types
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'ros2_ws/src/patrolbot_bridge'))
+from patrolbot_bridge.scan_timing import LaserAgeResult, parse_laser_age
+
 fake_module=types.ModuleType('test_fake_sbc_integration')
 class FakeSbc:
     def __init__(self):
@@ -18,7 +21,9 @@ class FakeSbc:
         self.lidar_scan_age_ms=0
     def _reply(self,connection,line): pass
     def _telemetry(self):
-        return (f'ODOM:{self.odom_pose[0]},{self.odom_pose[1]},{self.odom_pose[2]},0,0|LASER:'+self.laser_field).encode()
+        # Model the retained FakeSbc's scan and acquisition-age serialization.
+        return (f'ODOM:{self.odom_pose[0]},{self.odom_pose[1]},{self.odom_pose[2]},0,0'
+                f'|LASER:{self.laser_field}|LASER_AGE_MS:{self.lidar_scan_age_ms}').encode()
 fake_module.FakeSbc=FakeSbc
 spec=importlib.util.spec_from_file_location('fixture',Path(__file__).with_name('closed_loop_fixture.py'))
 fixture=importlib.util.module_from_spec(spec)
@@ -70,6 +75,9 @@ from test_fake_sbc_integration import harness, wait_until
                 wire=plant._telemetry()
             self.assertEqual(plant.lidar_scan_age_ms,180)
             self.assertIn(b'LASER_AGE_MS:180',wire)
+            self.assertEqual(wire.count(b'|LASER_AGE_MS:'),1)
+            self.assertEqual(parse_laser_age(wire.decode('ascii')),
+                LaserAgeResult(True,False,180,'age-valid'))
             self.assertAlmostEqual(plant.world_pose[2]-acquisition_yaw,.09,places=6)
             self.assertAlmostEqual(plant.samples[-1]['time'],100.18,places=6)
             scan=plant.snapshot()['scan_samples'][-1]

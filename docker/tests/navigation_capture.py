@@ -1,5 +1,48 @@
 """Assertions shared by isolated Nav2 integration and offline regression tests."""
 
+import re
+
+
+_RECOVERY_LOG_EVENTS = {
+    ('controller_server', 'Failed to make progress'): 'progress_failure',
+    ('controller_server', 'Received a goal, begin computing control effort.'): 'follow_path_start',
+    ('local_costmap.local_costmap', 'Received request to clear entirely the local_costmap'): 'local_clear',
+    ('global_costmap.global_costmap', 'Received request to clear entirely the global_costmap'): 'global_clear',
+    ('behavior_server', 'Running backup'): 'backup_start',
+    ('behavior_server', 'backup failed'): 'backup_failed',
+    ('behavior_server', 'Running spin'): 'spin_start',
+    ('behavior_server', 'spin failed'): 'spin_failed',
+    ('behavior_server', 'Running wait'): 'wait_start',
+    ('behavior_server', 'wait completed successfully'): 'wait_succeeded',
+}
+_STAMPED_LOG = re.compile(r'\[(\d+)\.(\d{1,9})\] \[([^]]+)\]:\s*(.*)')
+
+
+def recovery_log_cutoff(goal_sent_ns, observed_ns, monotonic_elapsed_s, deadline_overrun_s):
+    """Reject runs whose ROS log clock stepped relative to the test deadline."""
+    ros_elapsed_s = (observed_ns - goal_sent_ns) / 1e9
+    if abs(ros_elapsed_s - monotonic_elapsed_s) > .25:
+        raise ValueError(
+            f'ROS clock elapsed {ros_elapsed_s:.3f}s vs monotonic {monotonic_elapsed_s:.3f}s')
+    return observed_ns - round(deadline_overrun_s * 1e9)
+
+
+def progress_recovery_timeline(log, goal_sent_ns, observation_end_ns):
+    """Summarize stamped events from the isolated goal, before teardown."""
+    events = []
+    for line in log.splitlines():
+        fields = _STAMPED_LOG.search(line)
+        if fields is None:
+            continue
+        seconds, fraction, node, message = fields.groups()
+        event = _RECOVERY_LOG_EVENTS.get((node, message.strip()))
+        if event is None:
+            continue
+        stamp = int(seconds) * 1_000_000_000 + int(fraction.ljust(9, '0'))
+        if goal_sent_ns <= stamp <= observation_end_ns:
+            events.append({'event': event, 'since_goal_send_s': (stamp - goal_sent_ns) / 1e9})
+    return sorted(events, key=lambda entry: entry['since_goal_send_s'])
+
 
 def validate_outcome(capture):
     scenario = capture['scenario']
@@ -24,6 +67,9 @@ def validate_outcome(capture):
     elif scenario == 'progress-failure':
         assert capture['status'] == 6, 'frozen plant did not abort after bounded recovery'
         assert capture['stopped'], 'terminal navigation failure left motion commanded'
+        assert capture['world_pose'] == capture['frozen_start_pose'], 'frozen plant moved'
+        assert 'cancel_requested' not in capture['milestones_s'], 'natural exhaustion received a cancel'
+        assert capture['case_elapsed_s'] <= 120., 'natural exhaustion exceeded original budget'
     elif scenario == 'blocked-goal':
         assert capture['status'] == 6, 'outside-map goal did not abort'
         assert capture['case_elapsed_s'] <= 120., 'original case budget exceeded'

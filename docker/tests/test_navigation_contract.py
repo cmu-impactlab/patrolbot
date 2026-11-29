@@ -45,7 +45,9 @@ def test_success_requires_action_and_external_plant_arrival():
 def test_terminal_failure_or_cancel_requires_a_stopped_plant(scenario, status):
     check = load_contract().validate_outcome
     capture = {'scenario': scenario, 'status': status, 'stopped': True,
-               'terminal_commands': [(1., 'DRIVE:0:0')]}
+               'terminal_commands': [(1., 'DRIVE:0:0')],
+               'world_pose': [1., 2., 0.], 'frozen_start_pose': [1., 2., 0.],
+               'case_elapsed_s': 119., 'milestones_s': {'goal_accepted': 27.}}
     check(capture)
     with pytest.raises(AssertionError):
         check(dict(capture, stopped=False))
@@ -116,6 +118,46 @@ def test_stall_log_requires_ordered_failure_clear_and_retry():
     for bad in (lines[:1], lines[1:], list(reversed(lines)),
                 [lines[0], lines[2], lines[1]]):
         assert not parse('\n'.join(bad))
+
+
+def test_progress_timeline_uses_goal_window_and_event_time_not_flush_order():
+    parse = load_contract().progress_recovery_timeline
+    log = '\n'.join([
+        '[INFO] [99.9] [local_costmap.local_costmap]: Received request to clear entirely the local_costmap',
+        '[INFO] [106.250] [behavior_server]: Running backup',
+        '[ERROR] [104.000000001] [controller_server]: Failed to make progress',
+        '[WARN] [110.000000001] [behavior_server]: backup failed',
+        '[INFO] [107.1] [test_node]: Running spin',
+        '[INFO] [110.0] [behavior_server]: Running wait',
+    ])
+    assert parse(log, 100_000_000_000, 110_000_000_000) == [
+        {'event': 'progress_failure', 'since_goal_send_s': 4.000000001},
+        {'event': 'backup_start', 'since_goal_send_s': 6.25},
+        {'event': 'wait_start', 'since_goal_send_s': 10.},
+    ]
+
+
+def test_recovery_log_cutoff_discounts_poll_overshoot_and_rejects_clock_steps():
+    cutoff = load_contract().recovery_log_cutoff
+    assert cutoff(100_000_000_000, 112_500_000_000, 12.5, .01) == 112_490_000_000
+    for stepped_clock in (99_000_000_000, 419_000_000_000):
+        with pytest.raises(ValueError, match='ROS clock elapsed'):
+            cutoff(100_000_000_000, stepped_clock, 12.5, .01)
+
+
+def test_natural_stall_rejects_cancellation_displacement_or_overshoot():
+    check = load_contract().validate_outcome
+    capture = dict(scenario='progress-failure', status=6, stopped=True,
+                   terminal_commands=[(1., 'DRIVE:0:0')], world_pose=[1., 2., 0.],
+                   frozen_start_pose=[1., 2., 0.], case_elapsed_s=119.,
+                   milestones_s={'goal_accepted': 27.})
+    check(capture)
+    for key, altered in [
+        ('world_pose', [1.1, 2., 0.]), ('case_elapsed_s', 120.001),
+        ('milestones_s', {'goal_accepted': 27., 'cancel_requested': 80.}),
+    ]:
+        with pytest.raises(AssertionError):
+            check(dict(capture, **{key: altered}))
 
 
 def test_bounded_stall_cancel_requires_real_recovery_and_unchanged_plant():

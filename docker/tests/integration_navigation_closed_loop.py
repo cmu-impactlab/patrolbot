@@ -43,8 +43,11 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 
+STALL_SCENARIOS = ('progress-failure', 'bounded-stall-cancel', 'transient-stall')
 parser = argparse.ArgumentParser()
-parser.add_argument('--scenario', choices=('reach', 'cancel', 'progress-failure', 'bounded-stall-cancel', 'blocked-goal', 'stale-scan', 'lidar-off', 'origin-change', 'false-amcl-jump'), default='reach')
+parser.add_argument('--scenario', choices=(
+    'reach', 'cancel', 'blocked-goal', 'stale-scan', 'lidar-off', 'origin-change',
+    'false-amcl-jump', *STALL_SCENARIOS), default='reach')
 parser.add_argument('--tree', choices=('to-pose', 'through-poses'), default='to-pose')
 parser.add_argument('--map', default='cmuq-floor1')
 parser.add_argument('--output', type=Path, default=Path('/tmp/navigation-capture.json'))
@@ -94,8 +97,9 @@ def send(client, goal):
     return handle
 
 
-def stopped():
-    samples = fake.snapshot()['samples']
+def stopped(samples=None):
+    if samples is None:
+        samples = fake.snapshot()['samples']
     return len(samples) >= 5 and all(
         abs(s['velocity'][0]) < .001 and abs(s['velocity'][1]) < .001
         for s in samples[-5:])
@@ -256,9 +260,8 @@ try:
                         capture['actual_recovery_stages'].append(behavior)
             recovery_subscriptions.append(node.create_subscription(GoalStatusArray,
                 '/'+behavior+'/_action/status', observe_recovery, 10))
-    if args.scenario in ('progress-failure', 'bounded-stall-cancel'):
-        fake.motion_frozen = True
-        capture['frozen_start_pose'] = fake.snapshot()['world_pose']
+    if args.scenario in STALL_SCENARIOS:
+        capture['frozen_start_pose'] = fake.set_motion_frozen(True)
     if args.tree == 'through-poses':
         navigator = ActionClient(node, NavigateThroughPoses, '/navigate_through_poses')
         request = NavigateThroughPoses.Goal()
@@ -281,21 +284,27 @@ try:
     mark('goal_accepted')
     capture['goal_id'] = bytes(handle.goal_id.uuid).hex()
     result = handle.get_result_async()
-    if args.scenario == 'bounded-stall-cancel':
+    if args.scenario in ('bounded-stall-cancel', 'transient-stall'):
         def observed_stall_retry():
             with log_path.open() as stream:
                 stream.seek(navigation_log_offset)
                 capture['stall_recovery_log'] = stall_recovery_evidence(stream.read())
             return bool(capture['stall_recovery_log']) or result.done()
         assert wait_until(observed_stall_retry, timeout=45), 'no logged progress failure and contextual retry'
-        capture['no_success_before_cancel'] = not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED
-        assert capture['no_success_before_cancel'], 'frozen navigation succeeded'
+        succeeded_while_frozen = result.done() and result.result().status == GoalStatus.STATUS_SUCCEEDED
+        assert not succeeded_while_frozen, 'frozen navigation succeeded'
         assert capture['stall_recovery_log'], 'navigation terminated before progress failure and retry'
-        if not result.done():
-            mark('cancel_requested')
-            canceled = wait(handle.cancel_goal_async(), 5)
-            assert canceled.goals_canceling or result.done(), 'stall cancellation rejected'
-        wait(result, 5)
+        if args.scenario == 'transient-stall':
+            assert not result.done(), 'navigation terminated before thaw'
+            mark('plant_thawed')
+            capture['frozen_end_pose'] = fake.set_motion_frozen(False)
+        else:
+            capture['no_success_before_cancel'] = not succeeded_while_frozen
+            if not result.done():
+                mark('cancel_requested')
+                canceled = wait(handle.cancel_goal_async(), 5)
+                assert canceled.goals_canceling or result.done(), 'stall cancellation rejected'
+            wait(result, 5)
     if args.scenario in ('cancel', 'stale-scan', 'lidar-off', 'origin-change', 'false-amcl-jump'):
         assert wait_until(lambda: fake.snapshot()['distance_m'] > .05, timeout=30), 'controller never moved plant'
         if args.scenario != 'cancel':
@@ -347,19 +356,29 @@ try:
     capture['navigate_error_message'] = getattr(completed.result, 'error_msg', '')
     terminal_snapshot = fake.snapshot()['commands']
     terminal_index = len(terminal_snapshot)
-    if args.scenario == 'blocked-goal':
-        # Wait stops before its result; idle output can retain zero without publishing again.
+    verify_terminal_feedback = args.scenario in ('blocked-goal', 'transient-stall')
+    if verify_terminal_feedback:
+        # Idle output can retain zero without publishing again.
         capture['terminal_latched_drive'] = next((line for _, line in reversed(terminal_snapshot)
             if line.startswith('DRIVE:')), None)
     assert deadline - time.monotonic() >= .6, 'case budget cannot cover terminal output observation'
     terminal_observation_start = time.monotonic()
     time.sleep(.6)
     capture['terminal_observation_s'] = time.monotonic() - terminal_observation_start
-    capture['terminal_commands'] = fake.snapshot()['commands'][terminal_index:]
+    terminal_feedback = fake.snapshot()
+    capture['terminal_commands'] = terminal_feedback['commands'][terminal_index:]
+    if verify_terminal_feedback:
+        telemetry = terminal_feedback['scan_samples']
+        capture['terminal_feedback_fresh'] = bool(telemetry and
+            telemetry[-1]['delivered_at'] >= terminal_observation_start and
+            all(abs(value) < .001 for value in telemetry[-1]['odom_velocity']))
     assert wait_until(stopped, timeout=5), 'navigation left feedback plant moving'
     snapshot = fake.snapshot()
+    if verify_terminal_feedback:
+        late_command_index = terminal_index + len(capture['terminal_commands'])
+        capture['post_terminal_commands'] = snapshot['commands'][late_command_index:]
     capture.update(snapshot)
-    capture['stopped'] = stopped()
+    capture['stopped'] = stopped(snapshot['samples'])
     capture['drive_nonzero'] = any(line.startswith('DRIVE:') and
         any(abs(float(v)) > .001 for v in line.split(':')[1:]) for _, line in snapshot['commands'])
     capture['position_error_m'] = math.hypot(snapshot['world_pose'][0]-target[0], snapshot['world_pose'][1]-target[1])
@@ -375,8 +394,6 @@ try:
         capture['acceptance_mode'] = 'bounded-stall-cancel'
         capture['autonomous_recovery_exhaustion_passed'] = False
     if args.scenario == 'blocked-goal':
-        capture['terminal_feedback_fresh'] = bool(snapshot['samples'] and
-            snapshot['samples'][-1]['time'] >= terminal_observation_start)
         capture['actual_backup_motion'] = any(sample['velocity'][0] < -.001 for sample in snapshot['samples'])
         capture['actual_spin_motion'] = any(abs(sample['velocity'][1]) > .001 for sample in snapshot['samples'])
     else:
@@ -398,7 +415,7 @@ finally:
             cleanup_errors.append(f'{label}: {type(error).__name__}: {error}')
 
     recovery_end_ns = None
-    if capture.get('scenario') in ('progress-failure', 'bounded-stall-cancel') and navigation_started_ns is not None:
+    if capture.get('scenario') in STALL_SCENARIOS and navigation_started_ns is not None:
         # Read the log after the launch process flushed its outputs, but keep
         # shutdown-triggered events and incomparable clocks out of the evidence.
         observed_at = time.monotonic()

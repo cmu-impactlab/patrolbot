@@ -57,11 +57,12 @@ from test_fake_sbc_integration import harness, wait_until
             self.assertGreater(plant.world_pose[0],1)
             self.assertIn(b',0.2,0.1|LASER:',wire)
             self.assertGreater(plant.snapshot()['distance_m'],0)
-            before=list(plant.world_pose);plant.motion_frozen=True
+            before=plant.set_motion_frozen(True)
             plant.last_step=time.monotonic()-.1
             self.assertIn(b',0.0,0.0|LASER:',plant._telemetry())
             self.assertEqual(plant.world_pose,before)
-            plant.motion_frozen=False;plant.last_command=time.monotonic()-1
+            self.assertEqual(plant.set_motion_frozen(False), before)
+            plant.last_command=time.monotonic()-1
             self.assertIn(b',0.0,0.0|LASER:',plant._telemetry())
             clock=[100.]
             original=plant.raster.raycast
@@ -70,6 +71,7 @@ from test_fake_sbc_integration import harness, wait_until
                 return original(*args)
             plant.last_step=100.;plant.last_command=100.;plant.velocity=(0.,.5)
             plant.history=[]
+            plant.scan_cache=None  # Exercise a slow acquisition at an uncached pose.
             acquisition_yaw=plant.world_pose[2]
             with patch.object(fixture.time,'monotonic',side_effect=lambda:clock[0]), patch.object(plant.raster,'raycast',side_effect=slow_raycast):
                 wire=plant._telemetry()
@@ -84,6 +86,7 @@ from test_fake_sbc_integration import harness, wait_until
             self.assertEqual(scan['acquired_at'],100.)
             self.assertAlmostEqual(scan['delivered_at'],100.18,places=6)
             self.assertAlmostEqual(scan['world_pose'][2],acquisition_yaw,places=6)
+            self.assertEqual(scan['odom_velocity'], [0., .5])
             plant.scan_delay=2.
             wire=plant._telemetry()
             self.assertIn(f'LASER_AGE_MS:{plant.lidar_scan_age_ms}'.encode(),wire)
@@ -92,5 +95,17 @@ from test_fake_sbc_integration import harness, wait_until
             plant.scan_delay=0.
             plant._telemetry()
             self.assertLess(plant.lidar_scan_age_ms,100)
+            plant.set_motion_frozen(True)
+            plant._telemetry()
+            with patch.object(plant.raster, 'raycast', wraps=original) as raycast:
+                previous = plant.scan_samples[-1]
+                ranges = plant.laser_field
+                plant._telemetry()
+                raycast.assert_not_called()
+                self.assertEqual(plant.laser_field, ranges)
+                self.assertGreater(plant.scan_samples[-1]['acquired_at'], previous['acquired_at'])
+                plant.scan_delay = 1.
+                plant._telemetry()
+                self.assertGreaterEqual(plant.lidar_scan_age_ms, 1000)
 
 if __name__=='__main__':unittest.main()

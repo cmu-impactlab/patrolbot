@@ -30,6 +30,7 @@ class ClosedLoopFakeSbc(FakeSbc):
         self.motion_frozen=False
         self.scan_delay=0.
         self.history=[]
+        self.scan_cache=None
         super().__init__()
         self.charge_state=0
         self.dock_state='UNDOCKED'
@@ -66,6 +67,12 @@ class ClosedLoopFakeSbc(FakeSbc):
         self.samples.append(sample)
         self.history.append((now,list(self.world_pose)))
 
+    def set_motion_frozen(self, frozen):
+        with self._lock:
+            self._advance(time.monotonic())
+            self.motion_frozen = frozen
+            return list(self.world_pose)
+
     def _telemetry(self):
         now=time.monotonic()
         with self._lock:
@@ -74,15 +81,21 @@ class ClosedLoopFakeSbc(FakeSbc):
             scan_acquired_at,scan_pose=self.history[0]
             # A configured delay can precede retained startup history.
             scan_acquired_at=min(scan_acquired_at,now-self.scan_delay)
-        x,y,yaw=scan_pose
-        lx,ly,roll=self.laser
-        origin=(x+math.cos(yaw)*lx-math.sin(yaw)*ly,y+math.sin(yaw)*lx+math.cos(yaw)*ly)
-        ranges=[]
-        for i in range(self.beams):
-            angle=-math.pi/2+i*math.pi/(self.beams-1)
-            # Production laser static transform has a pi roll, reversing scan Y.
-            hit=self.raster.raycast(origin,yaw+(-angle if abs(roll-math.pi)<1e-5 else angle),15.)
-            ranges.append(str(hit['distance']) if hit['classification']=='occupied' else 'nan')
+        scan_key = (tuple(scan_pose), tuple(self.laser), self.beams)
+        cached_scan = self.scan_cache
+        if cached_scan is None or cached_scan[0] != scan_key:
+            x,y,yaw=scan_pose
+            lx,ly,roll=self.laser
+            origin=(x+math.cos(yaw)*lx-math.sin(yaw)*ly,y+math.sin(yaw)*lx+math.cos(yaw)*ly)
+            ranges=[]
+            for i in range(self.beams):
+                angle=-math.pi/2+i*math.pi/(self.beams-1)
+                # Production laser static transform has a pi roll, reversing scan Y.
+                hit=self.raster.raycast(origin,yaw+(-angle if abs(roll-math.pi)<1e-5 else angle),15.)
+                ranges.append(str(hit['distance']) if hit['classification']=='occupied' else 'nan')
+            # The raster is static. Reuse only the ranges, never acquisition time.
+            cached_scan = (scan_key, ','.join(ranges))
+            self.scan_cache = cached_scan
         with self._lock:
             # Both wire fields describe the same acquisition, as on the SBC.
             receipt=time.monotonic()
@@ -90,9 +103,10 @@ class ClosedLoopFakeSbc(FakeSbc):
             velocity=self.samples[-1]["velocity"]
             self.lidar_scan_age_ms=round((receipt-scan_acquired_at)*1000)
             self.scan_samples.append({'acquired_at':scan_acquired_at, 'delivered_at':receipt,
-                'world_pose':list(scan_pose), 'age_ms':self.lidar_scan_age_ms})
+                'world_pose':list(scan_pose), 'age_ms':self.lidar_scan_age_ms,
+                'odom_velocity':list(velocity)})
             # FakeSbc serializes the age field from lidar_scan_age_ms.
-            self.laser_field=','.join(ranges)
+            self.laser_field=cached_scan[1]
         wire=super()._telemetry()
         return wire.replace(b',0,0|LASER:',f',{velocity[0]},{velocity[1]}|LASER:'.encode(),1)
 

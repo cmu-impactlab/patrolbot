@@ -48,12 +48,21 @@ def validate_outcome(capture):
     scenario = capture['scenario']
     if scenario in ('cancel', 'progress-failure', 'bounded-stall-cancel'):
         assert terminal_output_stopped(capture['terminal_commands']), 'terminal navigation retained nonzero DRIVE output'
-    if scenario == 'reach':
-        assert capture['status'] == 4, 'NavigateToPose did not succeed'
+    if scenario in ('reach', 'transient-stall'):
+        assert capture['status'] == 4, 'navigation did not succeed'
         assert capture['drive_nonzero'], 'Nav2 never commanded motion'
         assert capture['distance_m'] > .25, 'feedback plant did not traverse a path'
         assert capture['position_error_m'] <= .25, 'plant missed commanded map position'
         assert capture['yaw_error_rad'] <= .50, 'plant missed commanded heading'
+        if scenario == 'transient-stall':
+            assert capture['frozen_end_pose'] == capture['frozen_start_pose'], 'frozen plant moved'
+            assert stall_recovery_evidence('\n'.join(capture['stall_recovery_log'])), 'no actual progress failure and contextual retry'
+            milestones = capture['milestones_s']
+            assert milestones['goal_accepted'] < milestones['plant_thawed'] < milestones['goal_result_received']
+            assert 'cancel_requested' not in milestones, 'transient stall received a cancel'
+            assert capture['stopped'], 'transient stall did not stop at the goal'
+            validate_terminal_feedback(capture)
+            assert capture['case_elapsed_s'] <= 120., 'transient stall exceeded original budget'
     elif scenario == 'cancel':
         assert capture['status'] == 5, 'canceled goal did not terminate canceled'
         assert capture['stopped'], 'plant kept moving after cancellation'
@@ -74,22 +83,28 @@ def validate_outcome(capture):
         assert capture['status'] == 6, 'outside-map goal did not abort'
         assert capture['case_elapsed_s'] <= 120., 'original case budget exceeded'
         assert capture['planner_failure_observed'], 'actual planner failure not observed'
-        assert capture['actual_recovery_stages'] == ['backup', 'spin', 'wait'] * 2, 'full behavior sequence missing'
-        assert capture['outer_recovery_stages'] == ['clear', 'backup', 'spin', 'wait'] * 2 + ['clear'], 'full outer sequence missing'
-        assert capture['full_outer_clears'] == 3, 'full outer clearing sequence missing'
+        assert capture['actual_recovery_stages'] == ['backup', 'spin', 'wait'] * 2 + ['backup'], 'full behavior sequence missing'
+        assert capture['outer_recovery_stages'] == ['backup', 'clear', 'spin', 'wait'] * 2 + ['backup'], 'full outer sequence missing'
+        assert capture['full_outer_clears'] == 2, 'full outer clearing sequence missing'
         assert capture['navigate_error_code'] != 0, 'terminal planner error code missing'
         assert capture['actual_backup_motion'] and capture['actual_spin_motion'], 'recovery feedback motion missing'
         assert capture['drive_nonzero'] and capture['stopped'], 'plant motion or terminal stop missing'
-        assert capture['terminal_observation_s'] >= .6, 'terminal observation incomplete'
-        assert capture['terminal_feedback_fresh'], 'no stopped feedback after terminal status'
-        baseline = capture['terminal_latched_drive']
-        assert isinstance(baseline, str) and terminal_output_stopped([(0, baseline)]), 'terminal DRIVE state was nonzero or absent'
-        assert terminal_output_stopped([(0, baseline)] + capture['terminal_commands']), 'terminal DRIVE became nonzero'
+        validate_terminal_feedback(capture)
     elif scenario in ('stale-scan', 'lidar-off', 'origin-change', 'false-amcl-jump'):
         assert capture['stopped'], 'stale scans did not stop the feedback plant'
         assert capture['blocked_nonzero'], 'stale scan hold forwarded nonzero DRIVE'
     else:
         raise AssertionError('unknown navigation scenario')
+
+
+def validate_terminal_feedback(capture):
+    assert capture['terminal_observation_s'] >= .6, 'terminal observation incomplete'
+    assert capture['terminal_feedback_fresh'], 'no stopped feedback after terminal status'
+    baseline = capture['terminal_latched_drive']
+    assert isinstance(baseline, str), 'terminal DRIVE baseline absent'
+    bounded_commands = [(0, baseline)] + capture['terminal_commands']
+    assert terminal_output_stopped(bounded_commands), 'terminal navigation did not hold zero DRIVE within the observation'
+    assert terminal_output_stopped(bounded_commands + capture['post_terminal_commands']), 'terminal navigation revived nonzero DRIVE after zero'
 
 
 def terminal_output_stopped(commands):
@@ -98,8 +113,8 @@ def terminal_output_stopped(commands):
     if not drives or any(len(values) != 2 for values in drives):
         return False
     stopped = [all(abs(value) < .001 for value in values) for values in drives]
-    # Normal cancellation ramps through the existing smoother; zero must arrive
-    # inside the runner's bounded observation and remain zero afterward.
+    # The last BackUp or FollowPath can finish before its zero crosses the
+    # smoother. Zero must arrive inside the observation and remain zero.
     return any(stopped) and all(stopped[stopped.index(True):])
 
 

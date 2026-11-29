@@ -10,6 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import Twist
 from lifecycle_msgs.msg import Transition
 from lifecycle_msgs.srv import ChangeState
@@ -254,12 +255,13 @@ def test_clear_precondition_accepts_reply_to_previous_probe():
 
 @pytest.fixture(scope='module')
 def monitor(tmp_path_factory):
+    executable = Path(get_package_prefix('nav2_collision_monitor')) / 'lib/nav2_collision_monitor/collision_monitor'
     log_path = fixture_log_path(
         'collision_monitor.log', tmp_path_factory.mktemp('collision-monitor'))
     with log_path.open('w') as log, NativeFixture(rclpy) as lifetime:
         process = lifetime.process(subprocess.Popen(
             [
-                '/opt/ros/jazzy/lib/nav2_collision_monitor/collision_monitor',
+                str(executable),
                 '--ros-args', '--params-file', str(PARAMS_FILE),
             ],
             stdout=log,

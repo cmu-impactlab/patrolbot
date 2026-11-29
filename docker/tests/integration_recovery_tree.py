@@ -30,20 +30,25 @@ from nav2_msgs.action import (NavigateToPose, NavigateThroughPoses, ComputePathT
     ComputePathThroughPoses, FollowPath, BackUp, Spin, Wait)
 from nav2_msgs.srv import ClearEntireCostmap, IsPathValid
 from rclpy.action import ActionClient, ActionServer
-from rclpy.action.server import CancelResponse
+from rclpy.action.server import CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from std_srvs.srv import SetBool
 from tf2_ros import StaticTransformBroadcaster
 from recovery_tree_capture import validate
 from recovery_budget.budget_capture import validate_budget
+from recovery_budget.retirement_fixture import SyntheticMotionFence, validate_retirement
 
+RETIREMENT_MODES = ('budget-reject-cancel', 'budget-late-ack')
 parser = argparse.ArgumentParser()
 parser.add_argument('--tree', choices=('to-pose','through-poses'), required=True)
-parser.add_argument('--mode', choices=('exhaust', 'fault-clears', 'budget-follow', 'budget-backup', 'budget-thaw'),
+parser.add_argument('--mode', choices=('exhaust', 'fault-clears', 'budget-follow', 'budget-backup',
+        'budget-thaw', *RETIREMENT_MODES),
     required=True)
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
 budget_probe = args.mode.startswith('budget-')
+retirement_probe = args.mode in RETIREMENT_MODES
 target_x = 13.42 if args.mode == 'budget-thaw' else 1.
 started = time.monotonic()
 deadline = started + 120.
@@ -78,6 +83,8 @@ if budget_probe:
         tree.remove(original_root)
         guard = ET.SubElement(tree, 'FrozenRecoveryGuard',
             error_code_id='{recovery_budget_error_code}')
+        if retirement_probe:
+            guard.set('fence_motion', 'true')
         guard.append(original_root)
         follow, = original_root.iter('FollowPath')
         follow.tag = 'ObservedFollowPath'
@@ -89,6 +96,14 @@ binary = Path(get_package_prefix('nav2_bt_navigator')) / 'lib/nav2_bt_navigator/
 assert str(binary).startswith('/opt/patrolbot_nav2/install/'), 'patched production navigator overlay unavailable'
 capture.update(navigator_binary=str(binary), navigator_binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
 process = executor = node = None
+if retirement_probe:
+    capture['acceptance_mode'] = 'offline-recovery-retirement-injected-actions'
+    capture['case_started_at'] = started
+    fence = SyntheticMotionFence()
+    child_cleanup = threading.Event()
+    release_late_goal = threading.Event()
+    held_children = []
+    motion_requests = []
 try:
     rclpy.init()
     node = rclpy.create_node('isolated_recovery_actions')
@@ -118,7 +133,31 @@ try:
 
     def cancel_child(kind, handle):
         record_motion(kind, 'cancel_requested', handle)
+        if args.mode == 'budget-reject-cancel' and kind == 'backup':
+            return CancelResponse.REJECT
         return CancelResponse.ACCEPT
+
+    def admit_child(kind, _goal):
+        motion_requests.append(kind)
+        if not fence.allows_new_child():
+            return GoalResponse.REJECT
+        if args.mode == 'budget-late-ack' and kind == 'backup':
+            capture['late_request_at'] = time.monotonic()
+            until(release_late_goal.is_set)
+        return GoalResponse.ACCEPT
+
+    def held_motion(kind, handle):
+        child = bytes(handle.goal_id.uuid).hex()
+        velocity = -.05 if kind == 'backup' else .22
+        while not child_cleanup.is_set():
+            if handle.is_cancel_requested:
+                handle.canceled()
+                record_motion(kind, 'canceled', handle)
+                return
+            fence.write(child, velocity)
+            time.sleep(.02)
+        handle.abort()
+        record_motion(kind, 'fixture_cleanup', handle)
 
     def execute(kind, action, handle):
         capture['events'].append(kind)
@@ -136,6 +175,17 @@ try:
             result.path = NavPath(); result.path.header.frame_id = 'map'; result.path.poses = [pose,target]
         else:
             capture['recovery_actions'].append(kind)
+        if (args.mode, kind) in (
+                ('budget-late-ack', 'follow'), ('budget-reject-cancel', 'backup')):
+            held_children.append(handle)
+            held_motion(kind, handle)
+            return result
+        if args.mode == 'budget-late-ack' and kind == 'backup':
+            capture['unsafe_child_id'] = bytes(handle.goal_id.uuid).hex()
+            assert not fence.write(capture['unsafe_child_id'], -.05), 'late child could write output'
+            handle.abort()
+            record_motion(kind, 'output_rejected', handle)
+            return result
         if (args.mode, kind) in (('budget-follow', 'follow'), ('budget-backup', 'backup')):
             until(lambda: handle.is_cancel_requested)
             handle.canceled()
@@ -143,6 +193,7 @@ try:
             return result
         if args.mode == 'budget-thaw' and kind == 'follow':
             following_since = time.monotonic()
+            child_frame = 'fixture_follow_path_' + bytes(handle.goal_id.uuid).hex()
             while time.monotonic() - following_since < 61.:
                 if handle.is_cancel_requested:
                     handle.canceled()
@@ -150,6 +201,7 @@ try:
                     return result
                 msg = Odometry()
                 msg.header.frame_id = 'odom'
+                msg.child_frame_id = child_frame
                 msg.header.stamp = node.get_clock().now().to_msg()
                 msg.pose.pose.orientation.w = 1.
                 msg.pose.pose.position.x = .22 * (time.monotonic() - following_since)
@@ -158,13 +210,20 @@ try:
         if kind != 'plan':
             record_motion(kind, 'succeeded', handle)
         handle.succeed(); return result
-    servers = [ActionServer(node, action, name, execute_callback=partial(execute,kind,action),
-            callback_group=group, **(dict(handle_accepted_callback=partial(accept_child,kind),
-            cancel_callback=partial(cancel_child,kind)) if budget_probe and kind != 'plan' else {}))
-        for action,name,kind in [(ComputePathToPose,'compute_path_to_pose','plan'),
-            (ComputePathThroughPoses,'compute_path_through_poses','plan'),
-            (FollowPath,'follow_path','follow'), (BackUp,'backup','backup'),
-            (Spin,'spin','spin'), (Wait,'wait','wait')]]
+    servers = []
+    for interface, name, kind in (
+            (ComputePathToPose, 'compute_path_to_pose', 'plan'),
+            (ComputePathThroughPoses, 'compute_path_through_poses', 'plan'),
+            (FollowPath, 'follow_path', 'follow'), (BackUp, 'backup', 'backup'),
+            (Spin, 'spin', 'spin'), (Wait, 'wait', 'wait')):
+        callbacks = {}
+        if budget_probe and kind != 'plan':
+            callbacks.update(handle_accepted_callback=partial(accept_child, kind),
+                cancel_callback=partial(cancel_child, kind))
+            if retirement_probe:
+                callbacks['goal_callback'] = partial(admit_child, kind)
+        servers.append(ActionServer(node, interface, name, execute_callback=partial(execute, kind, interface),
+            callback_group=group, **callbacks))
     def clear(kind, request, response):
         capture['events'].append(kind)
         # Outer clearing always clears local THEN global; contextual controller clearing is local-only.
@@ -179,6 +238,19 @@ try:
             return response
 
         services.append(node.create_service(IsPathValid, 'is_path_valid', path_valid, callback_group=group))
+    if retirement_probe:
+        def retire_motion(request, response):
+            if request.data:
+                fence.retire()
+                # Delay acknowledgment after applying the fence. The budget
+                # guard must keep waiting through the service round trip.
+                time.sleep(.15)
+                capture['fence_response_at'] = time.monotonic()
+                response.success = True
+            return response
+
+        services.append(node.create_service(SetBool, '/patrolbot_test/retire_motion',
+            retire_motion, callback_group=group))
     executor = MultiThreadedExecutor(num_threads=4); executor.add_node(node)
     thread = threading.Thread(target=executor.spin, daemon=True); thread.start()
     command = [str(binary),'--ros-args',
@@ -213,6 +285,34 @@ try:
         # distinguish a real child result from coincident shutdown.
         time.sleep(.25)
         capture['motion_events_before_shutdown'] = list(capture['motion_events'])
+    if retirement_probe:
+        capture['result_at'] = started + capture['result_elapsed_s']
+        if args.mode == 'budget-late-ack':
+            release_late_goal.set()
+            until(lambda: any(event['event'] == 'output_rejected' for event in capture['motion_events']))
+            capture['late_request_before_fence'] = capture['late_request_at'] < fence.snapshot()['closed_at']
+        else:
+            unsafe_child, = held_children
+            capture['unsafe_child_id'] = bytes(unsafe_child.goal_id.uuid).hex()
+            until(lambda: capture['unsafe_child_id'] in fence.snapshot()['rejected_children'])
+            capture['child_active_before_cleanup'] = unsafe_child.is_active
+        capture['accepted_before_second_goal'] = sum(e['event'] == 'accepted' for e in capture['motion_events'])
+        capture['requests_before_second_goal'] = len(motion_requests)
+        second = wait(client.send_goal_async(goal))
+        assert second.accepted, 'replacement did not reach the navigator fence'
+        capture['second_goal_id'] = bytes(second.goal_id.uuid).hex()
+        second_result = wait(second.get_result_async())
+        capture['second_status'] = second_result.status
+        capture['second_error_code'] = second_result.result.error_code
+        capture['requests_after_second_goal'] = len(motion_requests)
+        direct = ActionClient(node, FollowPath, 'follow_path')
+        assert direct.wait_for_server(timeout_sec=5.)
+        capture['direct_follow_refused'] = not wait(direct.send_goal_async(FollowPath.Goal())).accepted
+        time.sleep(.25)
+        capture['accepted_after_second_goal'] = sum(e['event'] == 'accepted' for e in capture['motion_events'])
+        capture['requests_after_direct'] = len(motion_requests)
+        capture['output_fence'] = fence.snapshot()
+        capture['motion_events_before_shutdown'] = list(capture['motion_events'])
     capture['elapsed_s'] = time.monotonic()-started
     capture['contextual_clear_calls'] = capture['events'].count('clear-local') - capture['events'].count('clear-global')
 except Exception as error:
@@ -220,6 +320,9 @@ except Exception as error:
     raise
 finally:
     signal.alarm(0)
+    if retirement_probe:
+        child_cleanup.set()
+        release_late_goal.set()
     if process is not None:
         process.terminate()
         try: process.wait(timeout=5.)
@@ -231,8 +334,10 @@ finally:
     capture['elapsed_s'] = time.monotonic()-started
     if 'status' in capture:
         try:
-            (validate_budget if budget_probe else validate)(capture)
-            capture['passed'] = True
+            if 'failure' not in capture:
+                check = validate_retirement if retirement_probe else (validate_budget if budget_probe else validate)
+                check(capture)
+                capture['passed'] = True
         except AssertionError as error:
             capture.update(passed=False, failure=str(error))
     args.output.write_text(json.dumps(capture, indent=2)+'\n')

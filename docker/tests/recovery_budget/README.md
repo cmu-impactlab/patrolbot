@@ -28,7 +28,26 @@ installed trees are outside the probe.
 
 The cached native image differs from the matched ARM64 review package. This
 fixture tests action orchestration with a synthetic controller and recovery
-server; it does not check zero DRIVE, real localization, physical motion, or
-late acknowledgment on stock Nav2's halt path. Production integration still
-requires a trusted motion-owner and odometry-origin signal and verified child
-retirement under delayed acceptance or cancel rejection.
+server; it does not check zero DRIVE, real localization, or physical motion.
+
+The optional retirement cases add a **synthetic** output owner. On budget
+expiry the guard stops ticking the child and waits for that owner's positive
+acknowledgment. The owner holds one lock while closing motion admission and
+setting its synthetic output to zero. Every later write is rejected.
+
+- The rejection case keeps an accepted BackUp child running after it refuses
+  cancellation and checks that this child's attempted writes cannot reach
+  output. Forced fixture cleanup happens after that observation.
+- The late-acknowledgment case delays the original BackUp acceptance until
+  after the navigation result. The late child cannot write, the companion
+  FollowPath cancels before the navigation result, and no extra motion child
+  is dispatched.
+- In both cases, a replacement navigation does not dispatch a motion child,
+  and the synthetic output owner refuses direct FollowPath.
+
+The test fence is latched until fixture teardown. This does not change stock
+Nav2 cancellation or supply a production source owner. A missing fence
+response prevents the budget guard from reporting expiry; it does not prove
+output stopped. A real integration must also handle loss of the output owner,
+verify the actual publication authority and odometry origin, and establish
+zero DRIVE through the matched bridge/SBC.

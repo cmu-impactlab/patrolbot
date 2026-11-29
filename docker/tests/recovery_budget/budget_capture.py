@@ -22,22 +22,30 @@ def validate_budget(capture):
     else:
         held_kind = 'follow' if capture['mode'] == 'budget-follow' else 'backup'
         expected += [(held_kind, 'cancel_requested'), (held_kind, 'canceled')]
-    assert [(event['kind'], event['event']) for event in events] == expected, 'unexpected child lifecycle'
-
-    active = set()
-    seen = set()
-    for event in events:
-        child = event['child_id']
-        if event['event'] == 'accepted':
-            assert child not in seen, 'child UUID was reused'
-            active.add(child)
-            seen.add(child)
-        elif event['event'] == 'cancel_requested':
-            assert child in active and child == events[-1]['child_id'], 'wrong child canceled'
-        else:
-            assert child in active, 'child result has no matching acceptance'
-            active.remove(child)
-    assert not active, 'child goal still active'
+    validate_children(events, expected)
     assert events[-1]['elapsed_s'] <= capture['result_elapsed_s'], 'child result arrived after navigator result'
     duration = capture['result_elapsed_s'] - events[1]['elapsed_s']
     assert 60. <= duration <= 65., 'terminal result did not arrive in the expected budget window'
+
+
+def validate_children(events, expected, remaining=()):
+    assert [(event['kind'], event['event']) for event in events] == expected, 'unexpected child lifecycle'
+    active = {}
+    seen = set()
+    canceled = set()
+    for event in events:
+        child = event['child_id']
+        kind = event['kind']
+        if event['event'] == 'accepted':
+            assert child not in seen, 'child UUID was reused'
+            active[child] = kind
+            seen.add(child)
+        elif event['event'] == 'cancel_requested':
+            assert active.get(child) == kind, 'wrong child canceled'
+            canceled.add(child)
+        else:
+            if event['event'] == 'canceled':
+                assert child in canceled, 'wrong child canceled'
+            assert active.get(child) == kind, 'child result has no matching acceptance'
+            del active[child]
+    assert set(active) == set(remaining), 'unexpected active children'

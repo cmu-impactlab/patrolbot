@@ -1,5 +1,6 @@
 #include "recovery_budget.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 #include "behaviortree_cpp/decorator_node.h"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav2_behavior_tree/plugins/action/follow_path_action.hpp"
+#include "std_srvs/srv/set_bool.hpp"
 
 namespace patrolbot::offline
 {
@@ -33,12 +35,21 @@ public:
       throw std::runtime_error("FrozenRecoveryGuard is an isolated fixture only");
     }
     config.blackboard->set(budget_key, budget_);
+    const auto fence = getInput<bool>("fence_motion");
+    if (fence && fence.value()) {
+      const auto node = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
+      fence_group_ = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+      fence_executor_.add_callback_group(fence_group_, node->get_node_base_interface());
+      fence_ = node->create_client<std_srvs::srv::SetBool>(
+        "/patrolbot_test/retire_motion", rmw_qos_profile_services_default, fence_group_);
+    }
   }
 
   static BT::PortsList providedPorts()
   {
     return {
       BT::OutputPort<FollowPath::Result::_error_code_type>("error_code_id", "Budget failure"),
+      BT::InputPort<bool>("fence_motion", false, "Require the synthetic output fence"),
     };
   }
 
@@ -51,7 +62,15 @@ public:
       throw std::runtime_error("Recovery budget probe requires the navigator UUID");
     }
     budget_->select_navigation(navigation);
-    if (budget_->expired(RecoveryBudget::Clock::now())) {
+    const bool expired = budget_->expired(RecoveryBudget::Clock::now());
+    retirement_started_ = retirement_started_ || (fence_ && expired);
+    if (retirement_started_ || expired) {
+      if (fence_ && !confirm_fence()) {
+        // Never dispatch another child or return a stop result while the
+        // output authority has not confirmed retirement.
+        setStatus(BT::NodeStatus::RUNNING);
+        return BT::NodeStatus::RUNNING;
+      }
       haltChild();
       setOutput("error_code_id", budget_expired_code);
       const auto node = config().blackboard->get<rclcpp::Node::SharedPtr>("node");
@@ -68,7 +87,29 @@ public:
   }
 
 private:
+  bool confirm_fence()
+  {
+    fence_executor_.spin_some();
+    if (!fence_confirmed_ && !fence_request_pending_ && fence_->service_is_ready()) {
+      auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
+      request->data = true;
+      fence_request_pending_ = true;
+      fence_->async_send_request(request, [this](FenceClient::SharedFuture response) {
+        fence_confirmed_ = response.get()->success;
+        fence_request_pending_ = false;
+      });
+    }
+    return fence_confirmed_;
+  }
+
+  using FenceClient = rclcpp::Client<std_srvs::srv::SetBool>;
   std::shared_ptr<RecoveryBudget> budget_;
+  bool retirement_started_{false};
+  bool fence_request_pending_{false};
+  bool fence_confirmed_{false};
+  rclcpp::CallbackGroup::SharedPtr fence_group_;
+  FenceClient::SharedPtr fence_;
+  rclcpp::executors::SingleThreadedExecutor fence_executor_;
 };
 
 class ObservedFollowPath : public nav2_behavior_tree::FollowPathAction
@@ -99,7 +140,9 @@ public:
   void on_wait_for_result(std::shared_ptr<const FollowPath::Feedback> feedback) override
   {
     const auto status = goal_handle_->get_status();
-    if (status == action_msgs::msg::GoalStatus::STATUS_EXECUTING) {
+    if (status == action_msgs::msg::GoalStatus::STATUS_EXECUTING ||
+      status == action_msgs::msg::GoalStatus::STATUS_ACCEPTED)
+    {
       observe_progress();
     }
     const auto navigation = config().blackboard->get<RecoveryBudget::GoalId>(path_key);
@@ -151,6 +194,13 @@ private:
     policy->start_following(attempt_navigation_, child, fixture_origin, now, true);
     auto sample = std::move(progress_);
     if (sample && sample->header.frame_id == "odom") {
+      auto child_id = rclcpp_action::to_string(child);
+      child_id.erase(std::remove(child_id.begin(), child_id.end(), '-'), child_id.end());
+      // The synthetic server tags its sample with the actual executing child.
+      // Its DDS status can arrive before the client installs the goal handle.
+      if (sample->child_frame_id != "fixture_follow_path_" + child_id) {
+        return;
+      }
       const auto stamp = rclcpp::Time(sample->header.stamp, node_->get_clock()->get_clock_type());
       const auto age = std::chrono::nanoseconds((node_->now() - stamp).nanoseconds());
       if (age >= std::chrono::nanoseconds::zero() && age <= std::chrono::milliseconds(500)) {

@@ -34,7 +34,8 @@ mkdir -- "$evidence/build"
 
 failed=0
 for tree in to-pose through-poses; do
-    for mode in exhaust fault-clears budget-follow budget-backup budget-thaw; do
+    for mode in exhaust fault-clears budget-follow budget-backup budget-thaw \
+            budget-reject-cancel budget-late-ack; do
         run="$evidence/$tree-$mode"
         mkdir -- "$run"
         status=0

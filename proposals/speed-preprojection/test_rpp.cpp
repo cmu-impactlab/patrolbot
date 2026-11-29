@@ -62,7 +62,7 @@ int main(int argc, char ** argv)
     auto map = std::make_shared<nav2_costmap_2d::Costmap2DROS>("offline_costmap");
     map->set_parameter(rclcpp::Parameter("robot_base_frame", "map"));
     map->set_parameter(rclcpp::Parameter("global_frame", "map"));
-    map->on_configure(rclcpp_lifecycle::State());
+    assert(map->on_configure(rclcpp_lifecycle::State()) == nav2_util::CallbackReturn::SUCCESS);
     map->getCostmap()->resizeMap(200, 200, 0.02, -2, -2);
     map->getCostmap()->resetMap(0, 0, 200, 200);
     OfflineRpp ctrl;
@@ -136,14 +136,30 @@ int main(int argc, char ** argv)
     assert(admission.leave(goal));
     assert(!ctrl.cycle(admission, goal, pose, speed, sink));
     assert(!ctrl.cycle(admission, {}, pose, speed, sink));
+    ctrl.reverse(false);
+    path(1.5, 0);
+    auto default_goal = admission.enter(owners[1]);
+    assert(ctrl.cycle(admission, default_goal, pose, speed, sink));
+    assert(sink.linear == 0.22 && sink.angular == 0.);
+    assert(admission.leave(default_goal));
+    auto zero_session = admission.connect();
+    auto zero_ticket = admission.prepare(
+      zero_session, {0., 0.}, CeilingAdmission::Clock::time_point::max());
+    assert(admission.commit(zero_ticket));
+    auto zero_goal = admission.enter(owners[1]);
+    assert(ctrl.cycle(admission, zero_goal, pose, speed, sink));
+    assert(sink.linear == 0. && sink.angular == 0.);
+    assert(admission.leave(zero_goal));
     auto recovery = admission.enter(owners[3]);
     assert(!ctrl.cycle(admission, recovery, pose, speed, sink));
     admission.deactivate();
     assert(!ctrl.cycle(admission, recovery, pose, speed, sink));
     ctrl.deactivate();
     ctrl.cleanup();
+    assert(map->on_cleanup(rclcpp_lifecycle::State()) == nav2_util::CallbackReturn::SUCCESS);
     std::cout << "PASS REAL Nav2 1.3.12 RPP: straight/curve/route/heading, actual collision "
-      "input equals sink, collision refusal, reverse refusal, stale/missing/wrong owner\n";
+      "input equals sink, collision refusal, reverse refusal, stale/missing/wrong owner, "
+      "next-goal defaults and explicit zero\n";
   }
   rclcpp::shutdown();
 }

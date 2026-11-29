@@ -145,9 +145,9 @@ class EpochRuntime(MapRuntimeMixin):
                 self.node._pose_at = 0.0
                 self.node._undock_scan_at = 0.0
 
-    def announce(self, session, epoch):
+    def announce(self, session, epoch, *, source_timing=False):
         with self.lock:
-            decision = self.guard.announce(session, epoch)
+            decision = self.guard.announce(session, epoch, source_timing=source_timing)
             if not decision.accepted:
                 self.invalidate_transport(decision.reason)
                 return
@@ -443,7 +443,7 @@ class EpochRuntime(MapRuntimeMixin):
                         <= (self.node.get_clock().now().nanoseconds - self.stamp_ns(message)) / 1e9
                         <= 1.0
                     ):
-                        raise ValueError('localization scan is stale or future dated')
+                        raise ValueError('AMCL pose timestamp is stale or future dated')
                     if origin != self.guard.epoch:
                         raise ValueError('odometry origin mismatch')
                     end = self._odom_history.at(self.stamp_ns(message), self.guard.epoch)

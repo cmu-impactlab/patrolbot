@@ -3,9 +3,9 @@
 PatrolBot Joystick Teleop — Logitech F710 (XInput, switch on 'X').
 
 Hold **RB (deadman)** to take manual control; release to hand control back to
-the operator. A rising RB edge cancels any active NavigateToPose goal before
-the joystick input is allowed to time out, so autonomous motion never resumes
-unexpectedly after manual takeover.
+the operator. A rising RB edge requests cancellation of both Nav2 navigation
+actions. Unknown cancellation retains a zero hold after release; known goals
+require terminal evidence before this producer goes silent.
 
 Drive with the **left analog stick** (smooth/proportional) OR the **D-pad**
 (falls back to it if the stick is centered). Output is **acceleration-ramped**
@@ -27,7 +27,7 @@ import os
 from uuid import uuid4
 
 import rclpy
-from action_msgs.msg import GoalStatus, GoalStatusArray
+from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import Twist
 from patrolbot_interfaces.msg import BaseState
@@ -53,6 +53,7 @@ from joystick_policy import (
     LIN_SIGN,
     LidarChord,
     adjust_trim,
+    NavigationCancelEvidence,
     apply_deadzone,
     axis_value,
     button_pressed,
@@ -121,16 +122,12 @@ class JoyTeleop(Node):
         self._joy_rearm_after_ns = self.get_clock().now().nanoseconds
         self._joy_neutral_stamp_ns = None
         self._base_motion_blocked = False
-        # Manual takeover is fail-closed on release: until Nav2 accepts the
-        # cancel-all request, keep publishing priority-8 zero rather than let a
-        # previous autonomous goal resume underneath the operator.
+        # Unknown cancellation retains priority-8 zero after manual release.
         self._takeover_pending = False
-        self._cancel_in_flight = False
-        self._next_cancel_retry = 0.0
-        self._cancel_unavailable_logged = False
-        self._nav_status_received = False
-        self._nav_goal_active = False
         self._takeover_generation = 0
+        self._last_cancel_at = None
+        self._nav_evidence = {name: NavigationCancelEvidence() for name in (
+            'navigate_to_pose', 'navigate_through_poses')}
         self._lidar_chord = LidarChord()
         self._lidar_toggle_pending = False
         self._lidar_in_flight = False
@@ -156,9 +153,11 @@ class JoyTeleop(Node):
         self.create_subscription(Joy, '/joy', self.joy_cb, 10)
         self.create_subscription(
             BaseState, '/patrolbot/base_state', self._base_state_cb, 10)
-        self.create_subscription(
-            GoalStatusArray, '/navigate_to_pose/_action/status',
-            self._navigation_status, qos_profile_action_status_default)
+        for name in self._nav_evidence:
+            self.create_subscription(
+                GoalStatusArray, f'/{name}/_action/status',
+                lambda message, name=name: self._navigation_status(message, name),
+                qos_profile_action_status_default)
         # Remapped to /input/joy in the launch (twist_mux arbitrates above nav).
         self.pub = self.create_publisher(Twist, '/cmd_vel_joy', 10)
         # Deadman evidence for the bridge: lets a human drive during
@@ -169,8 +168,11 @@ class JoyTeleop(Node):
         self.create_subscription(
             Bool, '/patrolbot/manual_undock_active', self._manual_undock_cb, 10)
         self.create_service(Trigger, '/patrolbot/joy_tuning_idle', self._tuning_idle)
-        self.nav_cancel = self.create_client(
-            CancelGoal, '/navigate_to_pose/_action/cancel_goal')
+        self.nav_cancels = {
+            'navigate_to_pose': self.create_client(
+                CancelGoal, '/navigate_to_pose/_action/cancel_goal'),
+            'navigate_through_poses': self.create_client(
+                CancelGoal, '/navigate_through_poses/_action/cancel_goal')}
         self.lidar_power = self.create_client(
             SetLidarPower, '/patrolbot/set_lidar_power')
         self.create_timer(self.dt, self.tick)
@@ -247,6 +249,7 @@ class JoyTeleop(Node):
         return response
 
     def _base_state_cb(self, message):
+        takeover_live = self._takeover_pending or self.active or self.was_pub
         if (getattr(message, 'undock_active', False) or
                 getattr(message, 'dock_state', '') == 'FAULT_STOPPED'):
             self._block_undock_input()
@@ -261,6 +264,9 @@ class JoyTeleop(Node):
             self._suspend_joy(
                 now_ns, reset_trims=generation_changed or link_changed, immediate_zero=True)
         self._base_motion_blocked = blocked
+        if takeover_live and (generation_changed or
+                              (not message.link_connected and link_was_connected)):
+            self._begin_manual_takeover()
         self._lidar_generation = message.session_generation
         self._base_state = message
         self._base_state_at = now_ns / 1e9
@@ -365,89 +371,85 @@ class JoyTeleop(Node):
     def _edge(self, btns, i):
         return button_pressed(btns, i) and not button_pressed(self.prev_btns, i)
 
-    def _navigation_status(self, message):
-        self._nav_status_received = True
-        self._nav_goal_active = any(
-            status.status in (
-                GoalStatus.STATUS_ACCEPTED,
-                GoalStatus.STATUS_EXECUTING,
-                GoalStatus.STATUS_CANCELING,
-            )
-            for status in message.status_list)
+    def _navigation_status(self, message, name):
+        evidence = self._nav_evidence[name]
+        if evidence.status(message):
+            # Positive evidence supersedes a request sent before that evidence.
+            if evidence.future is not None:
+                self.nav_cancels[name].remove_pending_request(evidence.future)
+                evidence.future = None
+            evidence.retry_at = float('-inf')
+        if (self._takeover_generation and not self._takeover_pending and
+                (self.active or self.was_pub) and
+                not self._nav_evidence[name].complete):
+            # A goal accepted across the cancel-all snapshot still needs cancel.
+            self._begin_manual_takeover()
+        self._finish_manual_takeover()
 
     def _begin_manual_takeover(self):
-        # Always send cancel-all, even when the last status was empty, so a goal
-        # accepted concurrently with the RB edge cannot slip through the race.
+        # New objects fence late replies and terminal evidence from old presses.
         self._takeover_pending = True
         self._takeover_generation += 1
-        self._next_cancel_retry = 0.0
-        self._cancel_unavailable_logged = False
-        self.get_logger().info(
-            'RB manual takeover requested — canceling any active Nav2 goal.')
+        for name, evidence in self._nav_evidence.items():
+            if evidence.future is not None:
+                self.nav_cancels[name].remove_pending_request(evidence.future)
+        self._nav_evidence = {
+            name: NavigationCancelEvidence(
+                evidence.active | (evidence.required - evidence.terminal))
+            for name, evidence in self._nav_evidence.items()}
         self._request_navigation_cancel()
 
+    def _finish_manual_takeover(self):
+        if self._takeover_pending and all(
+                evidence.complete for evidence in self._nav_evidence.values()):
+            self._takeover_pending = False
+            self.get_logger().info('Both Nav2 navigation cancellations confirmed.')
+            self._try_lidar_toggle()
+
     def _request_navigation_cancel(self):
-        if not self._takeover_pending or self._cancel_in_flight:
+        if not self._takeover_pending:
             return
         now = self.get_clock().now().nanoseconds / 1e9
-        if now < self._next_cancel_retry:
-            return
-        if not self.nav_cancel.service_is_ready():
-            self._next_cancel_retry = now + NAV_CANCEL_RETRY
-            if not self._cancel_unavailable_logged:
-                self._cancel_unavailable_logged = True
-                self.get_logger().warn(
-                    'Nav2 cancel service is unavailable; manual control remains '
-                    'available, but priority-8 zero will stay latched after RB '
-                    'release until cancellation can be confirmed.')
-            return
+        if self._last_cancel_at is not None and now < self._last_cancel_at:
+            # A ROS clock rewind must not strand cancellation behind old time.
+            for evidence in self._nav_evidence.values():
+                evidence.retry_at = now
+        self._last_cancel_at = now
+        for name, evidence in self._nav_evidence.items():
+            if evidence.accepted or now < evidence.retry_at:
+                continue
+            # Bound outstanding local requests even if a server never replies.
+            # Superseded futures cannot provide evidence for the next attempt.
+            if evidence.future is not None:
+                self.nav_cancels[name].remove_pending_request(evidence.future)
+                evidence.future = None
+            evidence.retry_at = now + NAV_CANCEL_RETRY
+            client = self.nav_cancels[name]
+            if not client.service_is_ready():
+                continue
+            try:
+                # Zero UUID/time is protocol cancel-all, never a motion request.
+                evidence.requested = True
+                future = client.call_async(CancelGoal.Request())
+            except Exception as exc:  # noqa: BLE001 - retain zero hold
+                self.get_logger().error(f'{name} cancel dispatch failed: {exc}')
+                continue
+            evidence.future = future
+            future.add_done_callback(
+                lambda result, name=name, evidence=evidence:
+                self._navigation_cancel_done(result, name, evidence))
 
-        # A zero UUID with a zero timestamp is the ROS action protocol's
-        # cancel-all request. It is safe when no goal exists.
-        request = CancelGoal.Request()
-        self._cancel_in_flight = True
-        future = self.nav_cancel.call_async(request)
-        generation = self._takeover_generation
-        future.add_done_callback(
-            lambda result: self._navigation_cancel_done(result, generation))
-
-    def _navigation_cancel_done(self, future, generation):
-        self._cancel_in_flight = False
-        if generation != self._takeover_generation:
-            self._request_navigation_cancel()
+    def _navigation_cancel_done(self, future, name, evidence):
+        if (self._nav_evidence[name] is not evidence or
+                evidence.future is not future):
             return
+        evidence.future = None
         try:
-            response = future.result()
+            evidence.cancel_reply(future.result())
         except Exception as exc:  # noqa: BLE001 - keep manual hold fail-closed
-            self.get_logger().error(
-                f'Nav2 cancel request failed: {exc}; retaining manual zero hold.')
-            self._next_cancel_retry = (
-                self.get_clock().now().nanoseconds / 1e9 + NAV_CANCEL_RETRY)
+            self.get_logger().error(f'{name} cancel result unavailable: {exc}')
             return
-        if int(response.return_code) != 0:
-            # CancelGoal returns ERROR_REJECTED when a cancel-all request finds
-            # no matching goals. A fresh empty action status proves that case is
-            # benign; other rejections retain the fail-closed manual zero hold.
-            if self._nav_status_received and not self._nav_goal_active:
-                self._takeover_pending = False
-                self._cancel_unavailable_logged = False
-                self.get_logger().info(
-                    'Nav2 reported no active goal during manual takeover.')
-                self._try_lidar_toggle()
-                return
-            self.get_logger().error(
-                f'Nav2 rejected manual takeover cancellation '
-                f'(return_code={response.return_code}); retaining zero hold.')
-            self._next_cancel_retry = (
-                self.get_clock().now().nanoseconds / 1e9 + NAV_CANCEL_RETRY)
-            return
-
-        self._takeover_pending = False
-        self._cancel_unavailable_logged = False
-        self.get_logger().info(
-            'Nav2 manual takeover cancellation accepted; autonomous motion '
-            'will not resume after RB release.')
-        self._try_lidar_toggle()
+        self._finish_manual_takeover()
 
     def joy_cb(self, m):
         b = m.buttons
@@ -576,7 +578,7 @@ class JoyTeleop(Node):
         if self.active or moving or self._takeover_pending:
             # While RB held (manual control) OR still coasting to a stop, keep
             # publishing at a steady rate. A pending takeover adds a fail-closed
-            # zero hold after release until Nav2 cancellation is accepted.
+            # zero hold after release until Nav2 cancellation is confirmed.
             t = Twist()
             t.linear.x = float(self.lin_cmd)
             t.angular.z = float(self.ang_cmd)

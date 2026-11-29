@@ -19,10 +19,13 @@ assert {p.name for p in Path('/sys/class/net').iterdir()} == {'lo'}
 sys.path.insert(0, '/validation/docker/tests')
 sys.path.insert(0, '/validation/ros2_ws/src/patrolbot_bridge/test')
 from closed_loop_fixture import ClosedLoopFakeSbc
-from navigation_capture import validate_outcome, stall_recovery_evidence, outer_recovery_stages
+from navigation_capture import (
+    outer_recovery_stages, progress_recovery_timeline, recovery_log_cutoff,
+    stall_recovery_evidence, validate_outcome)
 from test_fake_sbc_integration import wait_until as fixture_wait_until
 import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import Odometry
@@ -50,9 +53,15 @@ launch = base_launch = bridge = fake = executor = node = log = None
 shutdown = {}
 log_path = args.output.with_suffix('.log')
 capture = {'scenario': args.scenario, 'tree': args.tree, 'physical_acceptance': False}
-deadline = time.monotonic() + 120
+case_started = time.monotonic()
+deadline = case_started + 120
+capture['milestones_s'] = {}
 localization_pairs = []
 navigation_started_ns = None
+
+
+def mark(milestone):
+    capture['milestones_s'][milestone] = time.monotonic() - case_started
 
 
 def wait_until(predicate, timeout=10):
@@ -79,7 +88,7 @@ def pose(x, y, yaw=0.):
 
 
 def send(client, goal):
-    assert client.wait_for_server(timeout_sec=15), 'action server unavailable'
+    assert wait_until(client.server_is_ready, timeout=15), 'action server unavailable'
     handle = wait(client.send_goal_async(goal))
     assert handle.accepted, 'action rejected'
     return handle
@@ -104,7 +113,7 @@ def readiness():
 try:
     rclpy.init()
     node = Node('isolated_navigation_closed_loop')
-    catalog = MapCatalog('/opt/patrolbot_ws/install/patrolbot_navigation/share/patrolbot_navigation/maps')
+    catalog = MapCatalog(Path(get_package_share_directory('patrolbot_navigation')) / 'maps')
     entry = catalog.maps[args.map]
     # Find a 2.4 m square of canonical known-free raster, providing clearance
     # for the footprint, inflation, rotations and the .6 m test goal.
@@ -198,6 +207,7 @@ try:
     capture['startup_bt_state'] = wait(state.call_async(GetState.Request())).current_state.id
     assert capture['startup_bt_state'] == 2, 'Nav2 must configure inactive before coordinator activation'
     assert not bridge._epoch.commands_allowed
+    mark('navigator_configured')
     localize = ActionClient(node, LocalizeOnMap, '/patrolbot/localize_on_map')
     goal = LocalizeOnMap.Goal()
     goal.request_id = str(uuid4())
@@ -215,6 +225,7 @@ try:
     response = wait(handle.get_result_async(), 120).result
     assert response.localized and bridge._epoch.commands_allowed, (response, readiness())
     capture['localization_stages'] = stages
+    mark('localization_ready')
     target = (start[0] + .6*math.cos(start[2]), start[1] + .6*math.sin(start[2]), start[2])
     planner = ActionClient(node, ComputePathToPose, '/compute_path_to_pose')
     request = ComputePathToPose.Goal()
@@ -223,6 +234,7 @@ try:
     planned = wait(send(planner, request).get_result_async(), 30)
     assert planned.status == GoalStatus.STATUS_SUCCEEDED and len(planned.result.path.poses) > 2
     capture['planned_path_points'] = len(planned.result.path.poses)
+    mark('path_planned')
     if args.scenario == 'blocked-goal':
         # Exercise real planner/behavior errors directly; dashboard bounds admission is separate.
         x, y = (raster.width + 1) * raster.resolution, (raster.height + 1) * raster.resolution
@@ -260,9 +272,14 @@ try:
         navigator = ActionClient(node, NavigateToPose, '/navigate_to_pose')
         request = NavigateToPose.Goal()
         request.pose = pose(*target)
-    navigation_started_ns = node.get_clock().now().nanoseconds
     navigation_log_offset = log_path.stat().st_size
-    handle = send(navigator, request)
+    assert wait_until(navigator.server_is_ready, timeout=15), 'action server unavailable'
+    navigation_started_ns = node.get_clock().now().nanoseconds
+    mark('goal_request_started')
+    handle = wait(navigator.send_goal_async(request))
+    assert handle.accepted, 'action rejected'
+    mark('goal_accepted')
+    capture['goal_id'] = bytes(handle.goal_id.uuid).hex()
     result = handle.get_result_async()
     if args.scenario == 'bounded-stall-cancel':
         def observed_stall_retry():
@@ -275,6 +292,7 @@ try:
         assert capture['no_success_before_cancel'], 'frozen navigation succeeded'
         assert capture['stall_recovery_log'], 'navigation terminated before progress failure and retry'
         if not result.done():
+            mark('cancel_requested')
             canceled = wait(handle.cancel_goal_async(), 5)
             assert canceled.goals_canceling or result.done(), 'stall cancellation rejected'
         wait(result, 5)
@@ -319,9 +337,11 @@ try:
                 line.startswith('DRIVE:') and any(abs(float(v)) > .001 for v in line.split(':')[1:])
                 for _, line in fake.received[before:])
         if not result.done():
+            mark('cancel_requested')
             cancel_response = wait(handle.cancel_goal_async())
             assert cancel_response.goals_canceling or result.done(), 'goal cancellation rejected'
     completed = wait(result, 120)
+    mark('goal_result_received')
     capture['status'] = completed.status
     capture['navigate_error_code'] = completed.result.error_code
     capture['navigate_error_message'] = getattr(completed.result, 'error_msg', '')
@@ -350,6 +370,7 @@ try:
         assert all(pair['position_error_m'] <= .10 and pair['yaw_error_rad'] <= math.radians(3)
                    for pair in localization_pairs), 'moving AMCL alignment exceeds .10m/3deg'
     capture['case_elapsed_s'] = 120 - (deadline - time.monotonic())
+    mark('terminal_feedback_observed')
     if args.scenario == 'bounded-stall-cancel':
         capture['acceptance_mode'] = 'bounded-stall-cancel'
         capture['autonomous_recovery_exhaustion_passed'] = False
@@ -376,6 +397,15 @@ finally:
         except Exception as error:
             cleanup_errors.append(f'{label}: {type(error).__name__}: {error}')
 
+    recovery_end_ns = None
+    if capture.get('scenario') in ('progress-failure', 'bounded-stall-cancel') and navigation_started_ns is not None:
+        # Read the log after the launch process flushed its outputs, but keep
+        # shutdown-triggered events and incomparable clocks out of the evidence.
+        observed_at = time.monotonic()
+        recovery_end_ns = cleanup('recovery observation clock', lambda: recovery_log_cutoff(
+            navigation_started_ns, node.get_clock().now().nanoseconds,
+            observed_at - case_started - capture['milestones_s']['goal_request_started'],
+            max(0., observed_at - deadline)))
     if bridge:
         value = cleanup('readiness snapshot', readiness)
         if value is not None:
@@ -416,6 +446,9 @@ finally:
             cleanup('launch shutdown', stop_launch)
     if log:
         cleanup('log close', log.close)
+    if recovery_end_ns is not None:
+        capture['recovery_events'] = cleanup('progress recovery log', lambda: (
+            progress_recovery_timeline(log_path.read_text(), navigation_started_ns, recovery_end_ns)))
     if capture.get('scenario') == 'blocked-goal' and log_path.exists():
         teardown_log = log_path.read_text()
         exits = [line for line in teardown_log.splitlines() if 'process has died' in line]

@@ -22,7 +22,7 @@ from patrolbot_bridge.manual_active import manual_drive_bypass
 from patrolbot_bridge.manual_telemetry import ManualTelemetry
 from patrolbot_bridge.map_runtime import map_identity
 from patrolbot_bridge.odom_covariance import OdomCovariance
-from patrolbot_bridge.odom_validation import OdomSample, OdomValidator
+from patrolbot_bridge.odom_validation import OdomSample, OdomValidator, parse_odom_source
 from patrolbot_bridge.scan_timing import compute_scan_stamp_ns, parse_laser_age
 from patrolbot_bridge.tuning_policy import clamp_drive
 from patrolbot_interfaces.action import LocalizeOnMap
@@ -1105,7 +1105,8 @@ def attach_boundaries(runtime):
     turn.revoke = Mock()
     turn.hardware_problem = Mock(return_value='')
     n._undock_turn = turn
-    names = {'_parse_telemetry', '_parse_telemetry_guarded', '_laser_scan_message',
+    names = {'_parse_telemetry', '_parse_telemetry_guarded', '_publish_validated_odom',
+             '_laser_scan_message',
              '_manual_drive_allowed', 'cmd_vel_callback'}
     bridge = source_class('bridge_node', 'PatrolBotBridge', names)
     for name in names:
@@ -1221,11 +1222,20 @@ def test_stationary_retry_tuning_unknown_is_latched(runtime, phase, failure):
     session = runtime.begin_session()
     runtime.announce(session, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
     runtime.maps.stage = 'idle'  # remove the failed-map fence to test epoch dispatch too
-    mutation_calls = {name: len(c.calls) for name, c in runtime.node.clients.items()}
+    # A read-only readiness poll may run without releasing the mutation hold.
+    readiness_clients = (runtime._navigation_idle, runtime._tf_readiness)
+    mutation_clients = {
+        name: client for name, client in runtime.node.clients.items()
+        if client not in readiness_clients
+    }
+    mutation_calls = {name: len(client.calls) for name, client in mutation_clients.items()}
+    idle_calls = len(runtime._navigation_idle.calls)
+    runtime._navigation_probe_at = float('-inf')
     for _ in range(5):
         runtime.tick()
+    assert len(runtime._navigation_idle.calls) > idle_calls
     assert calls == [phase == 'reserve']
-    assert mutation_calls == {name: len(c.calls) for name, c in runtime.node.clients.items()}
+    assert mutation_calls == {name: len(client.calls) for name, client in mutation_clients.items()}
     refused(runtime, new_request(runtime), 'mutation unresolved')
     assert runtime._tuning_gate_outcome_unknown and not runtime.commands_allowed
 

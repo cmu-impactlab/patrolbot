@@ -65,12 +65,13 @@ A line missing either the `|` separator or either section label is rejected as m
 ### `AUX` — auxiliary telemetry
 
 ```text
-AUX:SONAR=x,y;x,y;...|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,motors,estop|DOCK=...
+AUX:SONAR=x,y;x,y;...|SONAR_AGE_MS=age|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,motors,estop|DOCK=...
 ```
 
 | Section | Fields | Publishes |
 |---|---|---|
-| `SONAR` | `x,y` pairs separated by `;` | `/sonar` (`sensor_msgs/msg/PointCloud2`, BEST_EFFORT) |
+| `SONAR` | `x,y` pairs separated by `;`; empty for fresh no-echo data | `/sonar` (`sensor_msgs/msg/PointCloud2`, BEST_EFFORT) |
+| `SONAR_AGE_MS` | Age of the oldest mapped rear reading, in ms; `-1` if unavailable (with `SONAR` omitted) | Acquisition stamp on `/sonar` |
 | `BATT` | volts, state of charge, charge state, temperature | `/battery` (`sensor_msgs/msg/BatteryState`) |
 | `FLAGS` | flags, fault, stall, motors enabled, E-stop pressed | `/diagnostics` |
 | `DOCK` | 10 fields, see below | `/patrolbot/base_state`, `/patrolbot/dock_readiness` |
@@ -80,8 +81,9 @@ AUX:SONAR=x,y;x,y;...|BATT=volts,soc,charge_state,temp|FLAGS=flags,fault,stall,m
 `state`, `phase`, `phase_name`, `active`, `attempts`, `rear_range_m`, `rear_usable`,
 `inhibited`, `inhibit_remaining_ms`, `profile_ok`
 
-`DOCK` is emitted only by protocol 2 servers. Unknown sections are skipped in both directions,
-so the two halves stay compatible across versions.
+`DOCK` is emitted only by protocol 2 servers. Unknown sections are skipped.
+The new bridge requires sonar age metadata before publishing a cloud. A legacy
+SBC still supplies other telemetry, but Nav2 holds when its sonar source times out.
 
 !!! info "Sections are parsed in isolation"
     Each `AUX` section is parsed and published independently. A malformed or missing section
@@ -253,6 +255,34 @@ accept an old queued seed/result; source stamps must follow the relevant
 barrier. Origin association does not waive existing covariance/freshness gates.
 The runtime coordinator and consumers below implement these gates; the pure
 contract itself never publishes a seed or releases navigation.
+
+### Motor odometry sample timing (optional protocol-2 capability)
+
+`ODOM_SOURCE_TIMING_V1` in HELLO requires one
+`|ODOM_SOURCE_MS:<sip_ms>,<age_ms>` section per navigation frame. Both fields
+are unsigned decimal milliseconds (1–16 digits, no leading zeroes except
+`0`). `sip_ms` is ARIA's monotonic receive timestamp for the applied motor
+SIP (`0x32`/`0x33`), adjusted by ARIA's configured kinematics delay. `age_ms`
+is the elapsed time from that timestamp to SBC frame assembly. If the stamp
+is unconfirmed, non-monotonic-clock-based or in the future, the SBC sends
+`-1,-1` and the bridge rejects the navigation frame. This is not a controller
+hardware clock or a synchronized SBC/Pi wall timestamp.
+
+An already-accepted stamp with identical odometry does not refresh pose,
+covariance, history or `/odom`; eligible scans on that frame can still publish
+while the accepted pose is fresh. An identical pose with a new stamp is not a
+duplicate. Conflicting payloads for the same stamp, regressed source/assembly
+time and expired acquisition-plus-queue age fail closed. Continuity uses the
+smaller of elapsed SIP time and elapsed Pi receipt time from the last distinct
+accepted sample, with the existing one-period margin and unchanged speed
+limits. Pose freshness discounts reported source age; TCP transit/short-write
+delay is not measured, and ROS message timestamps remain on the existing
+receipt-time path.
+
+Timing mode stays fixed across TCP reconnects for the same `ODOM_EPOCH`.
+Missing or malformed timing on an advertised stream never falls back to
+receipt-time validation. An older SBC with an explicit epoch but without the
+capability keeps receipt-time behavior; older bridges ignore the extension.
 
 ### Runtime recovery
 

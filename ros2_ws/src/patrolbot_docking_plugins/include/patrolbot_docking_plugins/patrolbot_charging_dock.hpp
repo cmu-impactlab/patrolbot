@@ -39,6 +39,7 @@ public:
   bool hasStoppedCharging() override;
 
 private:
+  friend class PatrolBotChargingDockTest;
   using ChargeRelease = patrolbot_interfaces::srv::ChargeRelease;
 
   void baseStateCallback(

@@ -38,14 +38,16 @@ def state(now, lidar='READY', generation=1, **changes):
 
 
 class Future:
-    def __init__(self):
+    def __init__(self, on_finish=lambda future: None):
         self.callback = None
+        self.on_finish = on_finish
 
     def add_done_callback(self, callback):
         self.callback = callback
 
     def finish(self, result=None, error=None):
         self.value, self.error = result, error
+        self.on_finish(self)
         self.callback(self)
 
     def result(self):
@@ -57,14 +59,19 @@ class Future:
 class Client:
     def __init__(self):
         self.ready, self.calls, self.futures = True, [], []
+        self.pending = set()
+
+    def remove_pending_request(self, future):
+        self.pending.discard(future)
 
     def service_is_ready(self):
         return self.ready
 
     def call_async(self, request):
         self.calls.append(request)
-        future = Future()
+        future = Future(self.pending.discard)
         self.futures.append(future)
+        self.pending.add(future)
         return future
 
 
@@ -73,6 +80,7 @@ def teleop(monkeypatch):
     class Node:
         def __init__(self, name):
             self.now, self.parameters, self.clients, self.messages = 1.0, {}, {}, []
+            self.subscriptions = {}
 
         def declare_parameter(self, name, value):
             self.parameters[name] = value
@@ -87,8 +95,8 @@ def teleop(monkeypatch):
             return SimpleNamespace(info=lambda text: None, warn=lambda text: None,
                                    error=lambda text: None)
 
-        def create_subscription(self, *args):
-            pass
+        def create_subscription(self, message_type, topic, callback, qos):
+            self.subscriptions[topic] = callback
 
         def create_publisher(self, *args):
             return SimpleNamespace(publish=self.messages.append)
@@ -156,7 +164,8 @@ def chord(teleop):
 
 
 def cancel_done(teleop):
-    teleop.nav_cancel.futures[-1].finish(SimpleNamespace(return_code=0))
+    for client in teleop.nav_cancels.values():
+        client.futures[-1].finish(SimpleNamespace(return_code=0, goals_canceling=[]))
 
 
 def power_client(teleop):
@@ -252,10 +261,10 @@ def test_standalone_restart_requires_fresh_neutral_and_new_press(teleop):
     restarted = type(teleop)()
     restarted.now += .02
     restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
-    assert not restarted.active and not restarted.nav_cancel.calls
+    assert not restarted.active and all(not client.calls for client in restarted.nav_cancels.values())
     restarted.joy_cb(joy(restarted.now))
     restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))  # timestamp did not advance
-    assert not restarted.active and not restarted.nav_cancel.calls
+    assert not restarted.active and all(not client.calls for client in restarted.nav_cancels.values())
     restarted.now += .02
     restarted.joy_cb(joy(restarted.now))
     restarted.now += .02
@@ -384,7 +393,7 @@ def test_toggle_requires_fresh_known_commissioned_state(teleop, changes):
     teleop._base_state_cb(state(teleop.now, **changes))
     chord(teleop)
     if changes.get('link_connected') is False:
-        assert not teleop.nav_cancel.calls
+        assert all(not client.calls for client in teleop.nav_cancels.values())
     else:
         cancel_done(teleop)
     assert not power_client(teleop).calls
@@ -442,7 +451,7 @@ def test_reconnect_or_joy_timeout_cannot_rearm_a_held_chord(teleop):
     teleop.now += 0.5
     teleop.tick()
     teleop.joy_cb(joy(teleop.now, True, True, True, True))
-    assert not teleop.nav_cancel.calls
+    assert all(not client.calls for client in teleop.nav_cancels.values())
     assert not power_client(teleop).calls
     teleop._base_state_cb(state(teleop.now, generation=2))
     teleop.joy_cb(joy(teleop.now, True, True, True, True))
@@ -457,6 +466,7 @@ def test_receiver_gap_resets_trim_and_requires_a_fresh_neutral_frame(teleop, tim
     teleop.joy_cb(message)
     teleop.tick()
     assert teleop.active and teleop.max_lin == .25 and teleop.lin_cmd > 0.
+    cancel_done(teleop)
     before = teleop.now
     teleop.now += .55
     if timer_detects_gap:
@@ -467,8 +477,7 @@ def test_receiver_gap_resets_trim_and_requires_a_fresh_neutral_frame(teleop, tim
     teleop.tick()
     assert not teleop.active and teleop.lin_tgt == 0.
     assert teleop.max_lin == .30 and not teleop._operator_linear_trim
-    assert len(teleop.nav_cancel.calls) == 1
-    cancel_done(teleop)
+    assert all(len(client.calls) == 1 for client in teleop.nav_cancels.values())
 
     teleop.now += .1
     teleop.joy_cb(joy(teleop.now))
@@ -477,7 +486,7 @@ def test_receiver_gap_resets_trim_and_requires_a_fresh_neutral_frame(teleop, tim
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     teleop.tick()
     assert teleop.active and 0. < teleop.lin_cmd < .30
-    assert len(teleop.nav_cancel.calls) == 2
+    assert all(len(client.calls) == 2 for client in teleop.nav_cancels.values())
 
 
 @pytest.mark.parametrize('blocked', [
@@ -515,7 +524,8 @@ def test_live_controller_trim_changes_targets_but_not_deadman_or_angular_axis(te
     idle.buttons[0] = 1
     teleop.joy_cb(idle)
     teleop.tick()
-    assert teleop.max_lin == .25 and not teleop.active and not teleop.nav_cancel.calls
+    assert teleop.max_lin == .25 and not teleop.active
+    assert all(not client.calls for client in teleop.nav_cancels.values())
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     for _ in range(30):
         teleop.tick()
@@ -528,7 +538,7 @@ def test_live_controller_trim_changes_targets_but_not_deadman_or_angular_axis(te
     assert .20 < teleop.lin_cmd < .25 and teleop.ang_cmd == 0.
     teleop.joy_cb(trimmed)
     assert teleop.max_lin == .20  # autorepeat is not a new press
-    assert len(teleop.nav_cancel.calls) == 1
+    assert all(len(client.calls) == 1 for client in teleop.nav_cancels.values())
 
 
 def test_controller_trim_rounding_cannot_exceed_a_fractional_cap_or_floor(teleop):
@@ -550,7 +560,7 @@ def test_controller_trim_rounding_cannot_exceed_a_fractional_cap_or_floor(teleop
 
 
 def test_existing_rb_takeover_retries_cancel_and_holds_zero_after_release(teleop):
-    teleop.nav_cancel.ready = False
+    teleop.nav_cancels['navigate_to_pose'].ready = False
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     teleop.tick()
     assert teleop.messages[-1].linear.x > 0.0
@@ -559,7 +569,7 @@ def test_existing_rb_takeover_retries_cancel_and_holds_zero_after_release(teleop
         teleop.tick()
     assert teleop.messages[-1].linear.x == 0.0
     assert teleop._takeover_pending
-    teleop.nav_cancel.ready = True
+    teleop.nav_cancels['navigate_to_pose'].ready = True
     teleop.now += 0.3
     teleop.tick()
     cancel_done(teleop)
@@ -570,7 +580,7 @@ def test_manual_evidence_is_not_kept_alive_by_the_takeover_zero_hold(teleop):
     # An unconfirmable takeover latches _takeover_pending, which keeps
     # publishing priority-8 zero. That fail-closed zero hold is not manual
     # intent and must not keep the bridge's manual bypass open.
-    teleop.nav_cancel.ready = False
+    teleop.nav_cancels['navigate_to_pose'].ready = False
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     teleop.tick()
     evidence = [m for m in teleop.messages if hasattr(m, 'data')]
@@ -607,11 +617,11 @@ def test_input_acquisition_age_is_rechecked_in_delayed_cancel_callback(teleop):
 def test_old_cancel_callback_requires_a_new_cancel_for_a_new_chord(teleop):
     teleop._base_state_cb(state(teleop.now))
     chord(teleop)
-    old_cancel = teleop.nav_cancel.futures[-1]
+    old_cancel = teleop.nav_cancels['navigate_to_pose'].futures[-1]
     chord(teleop)
     old_cancel.finish(SimpleNamespace(return_code=0))
     assert not power_client(teleop).calls
-    assert len(teleop.nav_cancel.calls) == 2
+    assert len(teleop.nav_cancels['navigate_to_pose'].calls) == 2
     cancel_done(teleop)
     assert len(power_client(teleop).calls) == 1
 
@@ -701,3 +711,319 @@ def test_queued_base_state_age_is_added_to_measured_age_before_toggle(teleop, fi
     chord(teleop)
     cancel_done(teleop)
     assert not power_client(teleop).calls
+
+
+def goal_info(number):
+    return SimpleNamespace(goal_id=SimpleNamespace(uuid=list(UUID(int=number).bytes)))
+
+
+def nav_status(teleop, name, *goals):
+    teleop.subscriptions[f'/{name}/_action/status'](SimpleNamespace(status_list=[
+        SimpleNamespace(goal_info=goal_info(number), status=code)
+        for number, code in goals]))
+
+
+def nav_reply(teleop, name, code=0, goals=()):
+    teleop.nav_cancels[name].futures[-1].finish(SimpleNamespace(
+        return_code=code, goals_canceling=[goal_info(number) for number in goals]))
+
+
+ACTIONS = ('navigate_to_pose', 'navigate_through_poses')
+
+
+@pytest.mark.parametrize('name', ACTIONS)
+@pytest.mark.parametrize('code', [1, 2, 3, 99])
+def test_empty_status_never_excuses_a_rejected_cancel(teleop, name, code):
+    nav_status(teleop, name)  # cached before takeover
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    nav_status(teleop, name)  # receipt after the request is not producer freshness
+    for action in ACTIONS:
+        nav_reply(teleop, action, code if action == name else 0)
+    teleop.joy_cb(joy(teleop.now))
+    teleop.tick()
+    assert teleop._takeover_pending
+    assert teleop.messages[-1].linear.x == teleop.messages[-1].angular.z == 0.
+    assert [m for m in teleop.messages if hasattr(m, 'data')][-1].data is False
+
+
+@pytest.mark.parametrize('name', ACTIONS)
+@pytest.mark.parametrize('terminal', [4, 5, 6])
+def test_cancel_ack_waits_for_matching_terminal_and_both_endpoints(teleop, name, terminal):
+    nav_status(teleop, name, (1, 2))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    for action in ACTIONS:
+        nav_reply(teleop, action, goals=(1,) if action == name else ())
+    teleop.joy_cb(joy(teleop.now))
+    for code in (1, 2, 3):
+        nav_status(teleop, name, (1, code), (2, terminal))
+        assert teleop._takeover_pending
+    nav_status(teleop, name)  # disappearance is not terminal evidence
+    teleop.now += .3
+    teleop.tick()
+    assert teleop._takeover_pending
+    assert len(teleop.nav_cancels[name].calls) == 1  # accepted request awaits terminal
+    nav_status(teleop, name, (1, terminal))
+    assert not teleop._takeover_pending
+    assert not teleop.active and teleop.lin_tgt == teleop.lin_cmd == 0.
+    teleop.tick()
+    count = len([m for m in teleop.messages if hasattr(m, 'linear')])
+    teleop.tick()
+    assert len([m for m in teleop.messages if hasattr(m, 'linear')]) == count
+
+
+def test_terminal_before_reply_is_correlated_but_pre_takeover_cache_is_not(teleop):
+    name = ACTIONS[0]
+    nav_status(teleop, name, (1, 5))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    nav_status(teleop, name, (2, 5))
+    nav_reply(teleop, name, goals=(1, 2))
+    nav_reply(teleop, ACTIONS[1])
+    assert teleop._takeover_pending
+    nav_status(teleop, name, (1, 5))
+    assert not teleop._takeover_pending
+
+
+@pytest.mark.parametrize('new_takeover', ['rb', 'generation', 'disconnect'])
+def test_old_callback_cannot_complete_a_new_generation_or_forget_unresolved_goals(teleop, new_takeover):
+    teleop._base_state_cb(state(teleop.now))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    nav_reply(teleop, ACTIONS[0], goals=(1,))
+    old = teleop.nav_cancels[ACTIONS[1]].futures[-1]
+    if new_takeover == 'rb':
+        teleop.joy_cb(joy(teleop.now))
+        teleop.joy_cb(joy(teleop.now, rb=True))
+    else:
+        teleop._base_state_cb(state(teleop.now, generation=2) if new_takeover == 'generation'
+                              else state(teleop.now, link_connected=False))
+    old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
+    assert teleop._takeover_pending
+    cancel_done(teleop)
+    assert teleop._takeover_pending  # UUID returned by old request still unresolved
+    nav_status(teleop, ACTIONS[0], (1, 5))
+    assert not teleop._takeover_pending
+    if new_takeover != 'rb':
+        assert not teleop.active and teleop.lin_cmd == teleop.lin_tgt == 0.
+
+
+@pytest.mark.parametrize('failure', ['dispatch', 'result', 'never'])
+def test_cancel_failures_retry_with_bounded_pending_requests_and_ignore_late_reply(teleop, failure):
+    client = teleop.nav_cancels[ACTIONS[0]]
+    call_async = client.call_async
+    if failure == 'dispatch':
+        client.call_async = lambda request: (_ for _ in ()).throw(RuntimeError('failed'))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    old = client.futures[-1] if client.futures else None
+    if failure == 'result':
+        old.finish(error=RuntimeError('lost result'))
+    nav_reply(teleop, ACTIONS[1])
+    teleop.joy_cb(joy(teleop.now))
+    client.call_async = call_async
+    for _ in range(5):
+        teleop.now += .3
+        teleop.tick()
+        assert teleop._takeover_pending
+        assert len(client.pending) <= 1
+        assert teleop.messages[-1].linear.x == teleop.messages[-1].angular.z == 0.
+    if old is not None:
+        old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
+        assert teleop._takeover_pending
+    nav_reply(teleop, ACTIONS[0])
+    assert not teleop._takeover_pending
+    assert not teleop.active and teleop.lin_cmd == teleop.lin_tgt == 0.
+
+
+def test_restarted_teleop_requires_its_own_reply_and_keeps_deadman_semantics(teleop):
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    old = teleop.nav_cancels[ACTIONS[0]].futures[-1]
+    restarted = type(teleop)()
+    for name in ACTIONS:
+        nav_status(restarted, name)
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
+    restarted.tick()
+    assert not restarted.active and restarted.lin_cmd == 0.
+    assert all(not client.calls for client in restarted.nav_cancels.values())
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now))
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
+    restarted.tick()
+    assert restarted.active and restarted.lin_cmd > 0.
+    old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
+    restarted.joy_cb(joy(restarted.now))
+    for _ in range(30):
+        restarted.tick()
+    assert restarted._takeover_pending and not restarted.active
+    assert restarted.lin_cmd == 0.
+    cancel_done(restarted)
+    assert not restarted._takeover_pending
+
+
+def test_joy_loss_then_late_cancellation_never_restores_drive_or_manual_bypass(teleop):
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    teleop.tick()
+    teleop.now += .5
+    for _ in range(30):
+        teleop.tick()
+    cancel_done(teleop)
+    teleop.tick()
+    assert not teleop.active and not teleop.deadman_was_down
+    assert teleop.lin_tgt == teleop.lin_cmd == 0.
+    assert [m for m in teleop.messages if hasattr(m, 'data')][-1].data is False
+    counts = [len(client.calls) for client in teleop.nav_cancels.values()]
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    assert not teleop.active and teleop.lin_tgt == teleop.lin_cmd == 0.
+    assert [len(client.calls) for client in teleop.nav_cancels.values()] == counts
+    teleop.now += .02
+    teleop.joy_cb(joy(teleop.now))
+    teleop.now += .02
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    assert teleop.active
+    assert [len(client.calls) for client in teleop.nav_cancels.values()] == [n + 1 for n in counts]
+
+
+def test_goal_accepted_after_empty_cancel_snapshot_is_canceled_during_manual_hold(teleop):
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    cancel_done(teleop)
+    assert not teleop._takeover_pending
+    nav_status(teleop, ACTIONS[1], (1, 1))
+    assert teleop._takeover_pending
+    assert all(len(client.calls) == 2 for client in teleop.nav_cancels.values())
+    cancel_done(teleop)
+    assert teleop._takeover_pending
+    teleop.joy_cb(joy(teleop.now))
+    nav_status(teleop, ACTIONS[1], (1, 5))
+    assert not teleop._takeover_pending and not teleop.active
+
+
+def test_completed_takeover_does_not_cancel_a_later_explicit_goal(teleop):
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    cancel_done(teleop)
+    teleop.joy_cb(joy(teleop.now))
+    teleop.tick()
+    nav_status(teleop, ACTIONS[0], (2, 1))
+    assert not teleop._takeover_pending
+    assert all(len(client.calls) == 1 for client in teleop.nav_cancels.values())
+
+
+def test_goal_already_terminal_before_first_takeover_does_not_stay_unresolved(teleop):
+    nav_status(teleop, ACTIONS[0], (1, 2))
+    nav_status(teleop, ACTIONS[0], (1, 4))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    cancel_done(teleop)
+    assert not teleop._takeover_pending
+
+
+def test_empty_success_cannot_erase_an_observed_active_goal(teleop):
+    nav_status(teleop, ACTIONS[0], (1, 2))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    cancel_done(teleop)
+    nav_status(teleop, ACTIONS[0])
+    assert teleop._takeover_pending
+    nav_status(teleop, ACTIONS[0], (1, 5))
+    assert not teleop._takeover_pending
+
+
+def test_new_goal_while_awaiting_terminal_gets_another_cancel(teleop):
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    nav_reply(teleop, ACTIONS[0], goals=(1,))
+    nav_reply(teleop, ACTIONS[1])
+    nav_status(teleop, ACTIONS[0], (1, 3), (2, 2))
+    teleop.now += .3
+    teleop.tick()
+    assert len(teleop.nav_cancels[ACTIONS[0]].calls) == 2
+    nav_reply(teleop, ACTIONS[0], goals=(2,))
+    nav_status(teleop, ACTIONS[0], (1, 5))
+    assert teleop._takeover_pending
+    nav_status(teleop, ACTIONS[0], (2, 5))
+    assert not teleop._takeover_pending
+
+
+def test_unknown_goal_status_is_not_terminal_evidence(teleop):
+    nav_status(teleop, ACTIONS[0], (1, 0))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    cancel_done(teleop)
+    assert teleop._takeover_pending
+
+
+@pytest.mark.parametrize('change', ['generation', 'disconnect'])
+def test_finished_takeover_session_changes_do_not_cancel_later_autonomy(teleop, change):
+    teleop._base_state_cb(state(teleop.now))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    cancel_done(teleop)
+    teleop.joy_cb(joy(teleop.now))
+    teleop.tick()
+    assert not teleop.was_pub and not teleop._takeover_pending
+    nav_status(teleop, ACTIONS[0], (10, 2))
+    counts = [len(client.calls) for client in teleop.nav_cancels.values()]
+    teleop._base_state_cb(state(teleop.now, generation=2) if change == 'generation'
+                          else state(teleop.now, link_connected=False))
+    teleop.tick()
+    assert [len(client.calls) for client in teleop.nav_cancels.values()] == counts
+    assert not teleop._takeover_pending and not teleop.was_pub
+
+
+@pytest.mark.parametrize('change', ['generation', 'disconnect'])
+@pytest.mark.parametrize('phase', ['unresolved', 'held', 'ramp', 'zero_tail', 'fault'])
+def test_live_takeover_session_changes_fence_using_pre_mutation_state(teleop, change, phase):
+    teleop._base_state_cb(state(teleop.now))
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1. if phase == 'ramp' else 0.))
+    if phase != 'unresolved':
+        cancel_done(teleop)
+    if phase in ('ramp', 'zero_tail'):
+        teleop.tick()
+        teleop.joy_cb(joy(teleop.now))
+    generation = teleop._takeover_generation
+    message = state(teleop.now, generation=2) if change == 'generation' else state(
+        teleop.now, link_connected=False)
+    if phase == 'fault':
+        message.dock_state = 'FAULT_STOPPED'
+    teleop._base_state_cb(message)
+    assert teleop._takeover_generation == generation + 1
+    assert teleop._takeover_pending and not teleop.active
+    assert teleop.lin_cmd == teleop.lin_tgt == 0.
+    counts = [len(client.calls) for client in teleop.nav_cancels.values()]
+    teleop._base_state_cb(message)
+    assert [len(client.calls) for client in teleop.nav_cancels.values()] == counts
+    cancel_done(teleop)
+    assert not teleop._takeover_pending and not teleop.active
+
+
+@pytest.mark.parametrize('unavailable', [False, True])
+def test_cancel_retry_deadline_resets_on_clock_rewind(teleop, unavailable):
+    client = teleop.nav_cancels[ACTIONS[0]]
+    client.ready = not unavailable
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    nav_reply(teleop, ACTIONS[1])
+    old = client.futures[-1] if client.futures else None
+    count = len(client.calls)
+    teleop.now -= 10.
+    client.ready = True
+    teleop.tick()
+    assert len(client.calls) == count + 1
+    assert len(client.pending) == 1
+    if old is not None:
+        old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
+        assert teleop._takeover_pending
+    nav_reply(teleop, ACTIONS[0])
+    assert not teleop._takeover_pending and not teleop.active
+
+
+@pytest.mark.parametrize('name', ACTIONS)
+@pytest.mark.parametrize('reactivation', [False, True])
+def test_positive_status_supersedes_pending_cancel_reply_in_actual_callbacks(teleop, name, reactivation):
+    if reactivation:
+        nav_status(teleop, name, (1, 2))
+    teleop.joy_cb(joy(teleop.now, rb=True))
+    other = next(action for action in ACTIONS if action != name)
+    nav_reply(teleop, other)
+    old = teleop.nav_cancels[name].futures[-1]
+    if reactivation:
+        nav_status(teleop, name, (1, 5))
+    nav_status(teleop, name, (1, 2))
+    old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
+    nav_status(teleop, name, (1, 5))
+    assert teleop._takeover_pending  # old response cannot resurrect superseded evidence
+    teleop.tick()
+    assert len(teleop.nav_cancels[name].calls) == 2
+    nav_reply(teleop, name)
+    assert not teleop._takeover_pending

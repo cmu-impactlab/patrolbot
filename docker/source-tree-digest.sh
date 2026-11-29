@@ -66,6 +66,7 @@ LC_ALL=C find "${paths[@]}" -type f \
   ! -path '*/tests/scan_timing_test' \
   ! -path '*/tests/lidar_power_test' \
   ! -path '*/tests/encoder_capture_test' \
+  ! -path '*/tests/sonar_telemetry_test' \
   -print0 \
   | LC_ALL=C sort -z \
   | while IFS= read -r -d '' file; do

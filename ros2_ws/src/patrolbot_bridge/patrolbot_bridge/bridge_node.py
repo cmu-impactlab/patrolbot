@@ -30,7 +30,12 @@ from patrolbot_bridge.lidar_state import LidarState
 from patrolbot_bridge.manual_active import manual_drive_bypass
 from patrolbot_bridge.manual_undock import ManualUndockRuntime
 from patrolbot_bridge.odom_covariance import OdomCovariance
-from patrolbot_bridge.odom_validation import OdomSample, OdomValidator
+from patrolbot_bridge.odom_validation import (
+    OdomSample,
+    OdomValidator,
+    parse_odom_source,
+    SOURCE_TIMING_FEATURE,
+)
 from patrolbot_bridge.safety_telemetry import (
     battery_diagnostic,
     BATTERY_MIN_OPERATING_VOLTS,
@@ -39,12 +44,8 @@ from patrolbot_bridge.safety_telemetry import (
     decode_fault_flags,
 )
 from patrolbot_bridge.scan_timing import compute_scan_stamp_ns, parse_laser_age
+from patrolbot_bridge.sonar_timing import sonar_age_ns
 from patrolbot_bridge.tuning_activation import ActivationCoordinator
-from patrolbot_bridge.tuning_authorization import (
-    AuthorizationError,
-    load_key as load_tuning_key,
-    verify as verify_tuning_authorization,
-)
 from patrolbot_bridge.tuning_backend import LifecycleBackend, RosParameterTransport
 from patrolbot_bridge.tuning_initialize import marker_path, RuntimeGuard
 from patrolbot_bridge.tuning_policy import clamp_drive, limits_from_store, PolicyCache
@@ -335,6 +336,7 @@ class PatrolBotBridge(Node):
             expected_period=float(self.get_parameter('odom_expected_period').value),
         )
         self._odom_rejections = {}
+        self._odom_rejection_details = {}
         self._last_odom_rejection_warning = 0.0
         self._odom_tf_stale = False
         self._tf_send_lock = threading.Lock()
@@ -687,6 +689,8 @@ class PatrolBotBridge(Node):
 
     def _record_odom_rejection(self, reason, detail=''):
         self._odom_rejections[reason] = self._odom_rejections.get(reason, 0) + 1
+        if detail:
+            self._odom_rejection_details[reason] = detail
         now = time.monotonic()
         if now - self._last_odom_rejection_warning < 5.0:
             return
@@ -694,7 +698,11 @@ class PatrolBotBridge(Node):
         counts = ', '.join(
             f'{name}={count}' for name, count in sorted(self._odom_rejections.items())
         )
-        suffix = f' ({detail})' if detail else ''
+        # Keep the latest evidence per reason between reports. An overspeed
+        # burst must not hide the step from a co-occurring heading warning.
+        details = sorted(self._odom_rejection_details.items())
+        self._odom_rejection_details.clear()
+        suffix = ''.join(f' [{name}: {evidence}]' for name, evidence in details)
         self.get_logger().error(
             f'Rejected SBC navigation frame: {reason}{suffix}; '
             f'odometry rejection counts: {counts}.'
@@ -710,6 +718,8 @@ class PatrolBotBridge(Node):
         ] + [
             KeyValue(key=f'rejected_{name}', value=str(count))
             for name, count in sorted(self._odom_rejections.items())
+        ] + [
+            KeyValue(key=f'last_{name}', value=evidence) for name, evidence in details
         ]
         diagnostics = DiagnosticArray()
         diagnostics.header.stamp = self.get_clock().now().to_msg()
@@ -726,12 +736,16 @@ class PatrolBotBridge(Node):
                 manual.observe(line, time.monotonic() if received_at is None else received_at, session)
             if not allowed:
                 return
-            self._parse_telemetry_guarded(line, received_at)
+            self._parse_telemetry_guarded(
+                line, received_at, source_timing=self._epoch.guard.source_timing
+            )
 
-    def _parse_telemetry_guarded(self, line, received_at=None):
+    def _parse_telemetry_guarded(self, line, received_at=None, *, source_timing=False):
         try:
             receipt_clock = self.get_clock().now()
-            queue_age = 0.0 if received_at is None else time.monotonic() - received_at
+            now = time.monotonic()
+            received_at = now if received_at is None else received_at
+            queue_age = now - received_at
             if not math.isfinite(queue_age) or not 0 <= queue_age <= self._odom_tf_timeout:
                 self._record_odom_rejection('stale-or-future-queued-odometry')
                 return
@@ -742,73 +756,31 @@ class PatrolBotBridge(Node):
             parts = line.split('|')
             odom_fields = parts[0].replace('ODOM:', '').split(',')
             laser_fields = parts[1].replace('LASER:', '').strip().split(',')
-
-            x = float(odom_fields[0])
-            y = float(odom_fields[1])
-            th = float(odom_fields[2])
-            vx = float(odom_fields[3])
-            vth = float(odom_fields[4])
-
-            now = time.monotonic()
-            validation = self._odom_validator.check_and_accept(
-                OdomSample(x, y, th, vx, vth), received_at if received_at is not None else now
-            )
-            if not validation.accepted:
-                self._record_odom_rejection(validation.reason)
+            try:
+                source = parse_odom_source(parts[2:], required=source_timing)
+            except ValueError as exc:
+                self._record_odom_rejection(str(exc))
                 return
 
-            with self._pose_lock:
-                # Was odom->base_link absent immediately before this pose --
-                # either never published, or withdrawn as stale?
-                tf_was_absent = (
-                    not self._pose_received or now - self._pose_at > self._odom_tf_timeout
-                )
-                self._px, self._py, self._pth = x, y, th
-                self._vx, self._vth = vx, vth
-                self._pose_received = True
-                self._pose_at = received_at if received_at is not None else now
-                self._odom_covariance.update(x, y, th)
-                pose_covariance = self._odom_covariance.pose_covariance()
-                twist_covariance = self._odom_covariance.twist_covariance()
-
-            if self._undock_turn.phase in ('turn', 'stopping', 'restoring'):
-                self._undock_turn.observe_turn_odom()
-
-            if tf_was_absent:
-                # Publish the transform here rather than waiting up to 20 ms
-                # for the next timer tick. /scan below is stamped from the same
-                # instant as /odom, so leaving it to the timer would let the
-                # first scan after a reconnect reach the costmap message filter
-                # with no transform covering it -- exactly the ordering this
-                # node publishes TF at 50 Hz to avoid. The timer keeps the
-                # transform alive from here on; this only leads it back in.
-                if self._odom_tf_stale:
-                    self._odom_tf_stale = False
-                    self.get_logger().info('odom->base_link resumed; SBC pose is fresh again.')
-                self._broadcast_odom_tf(x, y, th)
-
-            q = get_quaternion_from_euler(th)
-            stamp = rclpy.time.Time(nanoseconds=receipt_clock.nanoseconds - queue_age_ns).to_msg()
-            self._epoch._odom_history.add(
-                stamp.sec * 1_000_000_000 + stamp.nanosec, (x, y, th), self._epoch.guard.epoch
+            sample = OdomSample(*(float(field) for field in odom_fields))
+            validation = self._odom_validator.check_and_accept(
+                sample, received_at, source=source, queue_age=queue_age,
+                max_age=self._odom_tf_timeout,
             )
+            if not validation.accepted:
+                self._record_odom_rejection(validation.reason, validation.detail)
+                return
 
-            # /odom — receipt-time estimate; acquisition time is not on the wire
-            odom_msg = Odometry()
-            odom_msg.header.stamp = stamp
-            odom_msg.header.frame_id = 'odom'
-            odom_msg.child_frame_id = 'base_link'
-            odom_msg.pose.pose.position.x = x
-            odom_msg.pose.pose.position.y = y
-            odom_msg.pose.pose.orientation.x = q[0]
-            odom_msg.pose.pose.orientation.y = q[1]
-            odom_msg.pose.pose.orientation.z = q[2]
-            odom_msg.pose.pose.orientation.w = q[3]
-            odom_msg.twist.twist.linear.x = vx
-            odom_msg.twist.twist.angular.z = vth
-            odom_msg.pose.covariance = pose_covariance
-            odom_msg.twist.covariance = twist_covariance
-            self._publish_with_timing(self.odom_pub, odom_msg, '/odom')
+            if validation.repeated:
+                # A repeat cannot restore pose after a transport withdrawal,
+                # but it need not suppress a scan while the pose remains fresh.
+                with self._pose_lock:
+                    if not self._pose_received:
+                        return
+            else:
+                self._publish_validated_odom(
+                    sample, validation.fresh_at, now, receipt_clock.nanoseconds - queue_age_ns
+                )
 
             # /scan — preserve reported acquisition age plus local queue age.
             # After startup/reconnect, older scans may precede TF history and
@@ -864,9 +836,7 @@ class PatrolBotBridge(Node):
                 scan_msg = self._laser_scan_message(scan_stamp, ranges, self.SCAN_RANGE_MIN)
                 if not age.legacy:
                     with self._pose_lock:
-                        self._undock_scan_at = (
-                            received_at if received_at is not None else now
-                        ) - (age.age_ms or 0) / 1000.0
+                        self._undock_scan_at = received_at - (age.age_ms or 0) / 1000.0
                 self._publish_with_timing(self.scan_pub, scan_msg, '/scan')
                 if self.unfiltered_scan_pub is not None:
                     candidate = self._laser_scan_message(scan_stamp, raw_ranges, 0.0)
@@ -880,10 +850,56 @@ class PatrolBotBridge(Node):
                     throttle_duration_sec=10.0,
                 )
 
-        except (IndexError, ValueError) as exc:
+        except (IndexError, TypeError, ValueError) as exc:
             self._record_odom_rejection('malformed-telemetry', type(exc).__name__)
         except Exception as exc:
             self._record_odom_rejection('navigation-frame-error', type(exc).__name__)
+
+    def _publish_validated_odom(self, sample, fresh_at, now, receipt_ns):
+        x, y, th, vx, vth = sample.values()
+        with self._pose_lock:
+            tf_was_absent = (
+                not self._pose_received or now - self._pose_at > self._odom_tf_timeout
+            )
+            self._px, self._py, self._pth = x, y, th
+            self._vx, self._vth = vx, vth
+            self._pose_received = True
+            self._pose_at = fresh_at
+            self._odom_covariance.update(x, y, th)
+            pose_covariance = self._odom_covariance.pose_covariance()
+            twist_covariance = self._odom_covariance.twist_covariance()
+
+        if self._undock_turn.phase in ('turn', 'stopping', 'restoring'):
+            self._undock_turn.observe_turn_odom()
+
+        if tf_was_absent:
+            # Lead TF back in before the first scan after a gap; then the
+            # timer keeps it alive only while this odometry remains fresh.
+            if self._odom_tf_stale:
+                self._odom_tf_stale = False
+                self.get_logger().info('odom->base_link resumed; SBC pose is fresh again.')
+            self._broadcast_odom_tf(x, y, th)
+
+        q = get_quaternion_from_euler(th)
+        # Keep ROS message/history stamps on the existing receipt-time path.
+        # Source timing has no synchronized clock and is for validation/freshness.
+        stamp = Time(nanoseconds=receipt_ns).to_msg()
+        self._epoch._odom_history.add(receipt_ns, (x, y, th), self._epoch.guard.epoch)
+        odom_msg = Odometry()
+        odom_msg.header.stamp = stamp
+        odom_msg.header.frame_id = 'odom'
+        odom_msg.child_frame_id = 'base_link'
+        odom_msg.pose.pose.position.x = x
+        odom_msg.pose.pose.position.y = y
+        odom_msg.pose.pose.orientation.x = q[0]
+        odom_msg.pose.pose.orientation.y = q[1]
+        odom_msg.pose.pose.orientation.z = q[2]
+        odom_msg.pose.pose.orientation.w = q[3]
+        odom_msg.twist.twist.linear.x = vx
+        odom_msg.twist.twist.angular.z = vth
+        odom_msg.pose.covariance = pose_covariance
+        odom_msg.twist.covariance = twist_covariance
+        self._publish_with_timing(self.odom_pub, odom_msg, '/odom')
 
     @staticmethod
     def _laser_scan_message(stamp, ranges, range_min):
@@ -908,8 +924,8 @@ class PatrolBotBridge(Node):
         # AUX:SONAR=x,y;x,y;...|BATT=v,soc,cs,temp|FLAGS=flags,fault,stall,motors,estop
         #     |DOCK=state,phase,phase_name,active,attempts,rear_m,rear_usable,
         #           inhibited,inhibit_remaining_ms,profile_ok
-        # DOCK is emitted only by protocol 2 servers. Unknown sections are
-        # skipped, so this stays compatible in both directions.
+        # SONAR requires SONAR_AGE_MS from the paired SBC release. Legacy AUX
+        # still supplies other topics but cannot establish rear freshness.
         # Each section is parsed and published in isolation: a malformed or missing
         # section only skips its own topic and never affects the others or nav data.
         sections = {}
@@ -917,7 +933,9 @@ class PatrolBotBridge(Node):
             if '=' in part:
                 key, val = part.split('=', 1)
                 sections[key] = val
-        stamp = self.get_clock().now().to_msg()
+        now = time.monotonic()
+        receipt_clock = self.get_clock().now()
+        stamp = receipt_clock.to_msg()
         lidar_sections = [p[6:] for p in line[4:].split('|') if p.startswith('LIDAR=')]
         self._record_lidar_section(
             lidar_sections[0] if len(lidar_sections) == 1 else '', received_at
@@ -925,7 +943,17 @@ class PatrolBotBridge(Node):
 
         if 'SONAR' in sections:
             try:
-                self._publish_sonar(sections['SONAR'], stamp)
+                age_ns = sonar_age_ns(
+                    line, 0.0 if received_at is None else now - received_at
+                )
+                sonar_stamp = Time(nanoseconds=compute_scan_stamp_ns(
+                    receipt_clock.nanoseconds, age_ns
+                )).to_msg()
+                self._publish_sonar(sections['SONAR'], sonar_stamp)
+            except ValueError as error:
+                self.get_logger().warning(
+                    f'Dropping sonar: {error}.', throttle_duration_sec=10.0
+                )
             except Exception:
                 pass
                 # Record DOCK before publishing BATT even though BATT appears first on
@@ -998,12 +1026,14 @@ class PatrolBotBridge(Node):
 
     def _publish_sonar(self, data, stamp):
         points = []
-        for pair in data.split(';'):
-            if not pair:
-                continue
+        for pair in data.split(';') if data else ():
             xy = pair.split(',')
-            if len(xy) >= 2:
-                points.append((float(xy[0]), float(xy[1]), 0.0))
+            if len(xy) != 2:
+                raise ValueError('malformed sonar point')
+            x, y = map(float, xy)
+            if not math.isfinite(x) or not math.isfinite(y):
+                raise ValueError('non-finite sonar point')
+            points.append((x, y, 0.0))
 
         msg = PointCloud2()
         msg.header.stamp = stamp
@@ -1591,7 +1621,10 @@ class PatrolBotBridge(Node):
             return
         if hello is None:
             return
-        self._epoch.announce(self._session_generation, hello.odom_epoch)
+        self._epoch.announce(
+            self._session_generation, hello.odom_epoch,
+            source_timing=SOURCE_TIMING_FEATURE in hello.features,
+        )
         with self._state_lock:
             self._server_hello = hello
         features = sorted(hello.features) or ['none']
@@ -1894,8 +1927,6 @@ class PatrolBotBridge(Node):
             Twist, '/cmd_vel_out', lambda msg, info: self._tuning_velocity_observed(
                 '/cmd_vel_out', 'cmd_vel_mux', msg, info), 10)
         self.create_timer(.1, self._tuning_publisher_health, callback_group=self._callbacks)
-        self._tuning_authorization_key = None
-        self._tuning_robot_id = os.environ.get('PATROLBOT_ROBOT_ID', 'patrolbot-01')
         self._tuning_runtime_guard = None
         try:
             self._tuning_runtime_guard = RuntimeGuard(self._tuning_dir())
@@ -1911,19 +1942,13 @@ class PatrolBotBridge(Node):
             self._tuning_error = 'tuning state volume unavailable'
             return
         try:
-            self._tuning_authorization_key = load_tuning_key(
-                os.environ.get('PATROLBOT_TUNING_AUTH_KEY_FILE', ''))
-        except (AuthorizationError, OSError):
-            self.get_logger().warning(
-                'Tuning mutations disabled: private signing key unavailable.')
-        try:
             registry_path = self._tuning_registry_path()
             if not registry_path:
                 raise RuntimeError('tuning registry is not installed')
             registry = _read_registry(registry_path)
             store = RevisionStore(self._tuning_dir(), registry)
-            # No verified native parameter mutability and no approved fixed
-            # backend yet: every activation request is refused, never faked.
+            # The backend is retained for readback and existing recovery holds,
+            # not activation.
             self._tuning_transport = RosParameterTransport(self)
             from patrolbot_bridge.tuning_readback import ParameterObserver
             self._parameter_observer = ParameterObserver(
@@ -1932,7 +1957,7 @@ class PatrolBotBridge(Node):
             backend = LifecycleBackend(
                 store, self._tuning_transport, self._tuning_evidence,
                 self._tuning_require_seed,
-                enabled=os.environ.get('PATROLBOT_TUNING_RUNTIME_ENABLED', '0') == '1',
+                enabled=False,
                 selected_map=self._tuning_selected_map,
                 generation=lambda: (self._session_generation, self._epoch.guard.generation))
             coordinator = ActivationCoordinator(store, self._epoch, backend)
@@ -1943,10 +1968,8 @@ class PatrolBotBridge(Node):
             self._tuning_store = store
             self._tuning_service = TuningService(
                 store, coordinator,
-                mutations_enabled=self._tuning_authorization_key is not None,
                 runtime_readback=self._current_tuning_readback,
-                parameter_readback=self._parameter_observer.current,
-                write_admission=self._tuning_save_admission)
+                parameter_readback=self._parameter_observer.current)
             try:
                 job = coordinator.recover()
             except StoreUnavailable as exc:
@@ -1981,15 +2004,6 @@ class PatrolBotBridge(Node):
             return False
         except OSError:
             return True
-
-    def _tuning_save_admission(self):
-        # Saving desired state neither commands motion nor changes live nodes.
-        # It requires a fresh SBC link, not motors, localization or safe idle.
-        now = time.monotonic()
-        with self._state_lock:
-            linked = bool(self._link_connected and self._flags_at
-                          and 0 <= now - self._flags_at <= .5)
-        return linked, '' if linked else 'The SBC link is disconnected or stale.'
 
     @staticmethod
     def _tuning_dir():
@@ -2253,12 +2267,7 @@ class PatrolBotBridge(Node):
             self._tuning_readback_lock.release()
 
     def _tuning_callback(self, request, response):
-        """
-        Serve inspection and short-lived server-authorized tuning mutations.
-
-        A DDS actor claim alone is never authority: mutations require a valid
-        signature from the authenticated server bound to this robot and request.
-        """
+        """Serve inspection only, including for clients with old signing keys."""
         request_id = None
         try:
             if self._tuning_service is not None:
@@ -2273,12 +2282,7 @@ class PatrolBotBridge(Node):
                           and isinstance(payload.get('request'), dict) else None)
                 request_id = raw_id if isinstance(raw_id, str) and len(raw_id) <= 128 else None
                 if operation not in ('read', 'status'):
-                    try:
-                        payload = verify_tuning_authorization(
-                            payload, getattr(self, '_tuning_authorization_key', None),
-                            getattr(self, '_tuning_robot_id', 'patrolbot-01'))
-                    except AuthorizationError as exc:
-                        raise ServiceError('refused', 'read_only: ' + str(exc)) from exc
+                    raise ServiceError('refused', 'read_only: tuning changes have been removed')
                 elif payload.get('authorization') is None:
                     payload = {k: v for k, v in payload.items() if k != 'authorization'}
                 response.result_json = self._tuning_service.result_json(

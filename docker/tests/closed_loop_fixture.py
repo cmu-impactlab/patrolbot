@@ -91,7 +91,8 @@ class ClosedLoopFakeSbc(FakeSbc):
             self.lidar_scan_age_ms=round((receipt-scan_acquired_at)*1000)
             self.scan_samples.append({'acquired_at':scan_acquired_at, 'delivered_at':receipt,
                 'world_pose':list(scan_pose), 'age_ms':self.lidar_scan_age_ms})
-            self.laser_field=','.join(ranges)+'|LASER_AGE_MS:'+str(self.lidar_scan_age_ms)
+            # FakeSbc serializes the age field from lidar_scan_age_ms.
+            self.laser_field=','.join(ranges)
         wire=super()._telemetry()
         return wire.replace(b',0,0|LASER:',f',{velocity[0]},{velocity[1]}|LASER:'.encode(),1)
 

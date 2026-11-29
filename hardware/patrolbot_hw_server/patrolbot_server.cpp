@@ -27,6 +27,8 @@
 #include "manual_turn_scan.hpp"
 #include "scan_timing.hpp"
 #include "lidar_power.hpp"
+#include "sip_odometry.hpp"
+#include "sonar_telemetry.hpp"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -423,7 +425,9 @@ patrolbot::RearSonarStatus readRearSonar(
     if (index < 0 || index >= sonar_count) continue;
     ArSensorReading* reading = robot->getSonarReading(index);
     if (reading == NULL) continue;
-    if (reading->getTimeTaken().mSecSince() > profile.rear_sonar_fresh_ms) {
+    if (!patrolbot::sonarAcquisitionValid(reading->getTimeTaken().mSecSince(),
+                                        reading->getRange(),
+                                        profile.rear_sonar_fresh_ms)) {
       continue;
     }
     ++fresh;
@@ -1061,6 +1065,7 @@ int main(int argc, char** argv) {
     Aria::exit(1);
   }
 
+  patrolbot::SipOdometryObserver sip_odometry(robot);
   EncoderObserver encoder_observer(robot);
   encoder_observer.start(odom_epoch);
   robot.runAsync(true);
@@ -1073,10 +1078,9 @@ int main(int argc, char** argv) {
              "Sonar enabled. Motors were NOT enabled at startup.");
 
   // ARIA already asks the base for its uARCS CONFIG packet during connection
-  // negotiation and parses it, but nothing has ever read the result. It carries
-  // the odometry calibration constants and the gyro configuration, none of which
-  // are recorded anywhere. Log them once; this reads memory ARIA already holds
-  // and issues no new command to the base.
+  // negotiation. Record the cached calibration and firmware-reported limits,
+  // then distinguish those from ARIA's effective host-side settings. Reading
+  // these getters issues no command to the base.
   {
     const ArRobotConfigPacketReader* config = robot.getOrigRobotConfig();
     int waitedMs = 0;
@@ -1098,11 +1102,32 @@ int main(int argc, char** argv) {
                  config->getDriftFactor(), config->getHasGyro() ? 1 : 0,
                  config->getGyroType(), config->getGyroFWVersion(),
                  config->getGyroCW(), config->getGyroCCW());
+      const char* firmware = config->getFirmwareVersion();
+      ArLog::log(ArLog::Normal,
+                 "uARCS MOTION CONFIG: Firmware=%.32s TransVelTopMmS=%d "
+                 "TransVelMaxMmS=%d TransAccelMmS2=%d TransDecelMmS2=%d "
+                 "RotVelTopDegS=%d RotVelMaxDegS=%d RotAccelDegS2=%d "
+                 "RotDecelDegS2=%d",
+                 firmware[0] == '\0' ? "unknown" : firmware,
+                 config->getTransVelTop(), config->getTransVelMax(),
+                 config->getTransAccel(), config->getTransDecel(),
+                 config->getRotVelTop(), config->getRotVelMax(),
+                 config->getRotAccel(), config->getRotDecel());
+      ArLog::log(ArLog::Normal,
+                 "ARIA MOTION LIMITS: AbsoluteTransVelMaxMmS=%.1f "
+                 "TransVelMaxMmS=%.1f TransAccelMmS2=%.1f TransDecelMmS2=%.1f "
+                 "AbsoluteRotVelMaxDegS=%.1f RotVelMaxDegS=%.1f "
+                 "RotAccelDegS2=%.1f RotDecelDegS2=%.1f",
+                 robot.getAbsoluteMaxTransVel(), robot.getTransVelMax(),
+                 robot.getTransAccel(), robot.getTransDecel(),
+                 robot.getAbsoluteMaxRotVel(), robot.getRotVelMax(),
+                 robot.getRotAccel(), robot.getRotDecel());
       robot.unlock();
     } else {
       ArLog::log(ArLog::Terse,
                  "uARCS CONFIG: packet did not arrive within 3000 ms; "
                  "calibration constants unknown.");
+      ArLog::log(ArLog::Terse, "uARCS MOTION CONFIG: unavailable");
     }
   }
 
@@ -1451,6 +1476,7 @@ int main(int argc, char** argv) {
       const double th = robot.getTh() * M_PI / 180.0;
       motion.linear = robot.getVel() / 1000.;
       motion.angular = robot.getRotVel() * M_PI / 180.;
+      const patrolbot::SipOdometryStamp odom_stamp = sip_odometry.stamp();
       robot.unlock();
       telemetry << "ODOM:" << x << "," << y << "," << th << ","
                 << motion.linear << "," << motion.angular << "|LASER:";
@@ -1467,31 +1493,17 @@ int main(int argc, char** argv) {
       // Pi's clock epoch. Unknown/old scans carry no ranges and age -1.
       telemetry << "|LASER_AGE_MS:" << laserAgeMs
                 << "|ODOM_EPOCH:" << odom_epoch;
+      odom_stamp.appendTo(telemetry, ArTime());
       telemetry << "\n";
 
       if (++auxCounter >= auxInterval) {
         auxCounter = 0;
         robot.lock();
-        // Emit SONAR every AUX cycle, including an empty field for a fresh clear scan.
-        telemetry << "AUX:SONAR=";
-        bool firstSonar = true;
-        const int numSonar = robot.getNumSonar();
-        for (int i = 0; i < numSonar; ++i) {
-          ArSensorReading* reading = robot.getSonarReading(i);
-          if (!reading) continue;
-          const double range = reading->getRange();
-          if (range >= 4335.0) continue;
-          const double local_x =
-              reading->getSensorX() + range * reading->getSensorDX();
-          const double local_y =
-              reading->getSensorY() + range * reading->getSensorDY();
-          if (!firstSonar) telemetry << ";";
-          telemetry << (local_x / 1000.0) << "," << (local_y / 1000.0);
-          firstSonar = false;
-        }
+        telemetry << "AUX:";
+        patrolbot::appendRearSonar(telemetry, robot, profile);
         const double soc = robot.haveStateOfCharge()
                                ? robot.getStateOfCharge() : -1.0;
-        telemetry << "|BATT=" << robot.getRealBatteryVoltageNow() << ","
+        telemetry << "BATT=" << robot.getRealBatteryVoltageNow() << ","
                   << soc << "," << robot.getChargeState() << ","
                   << static_cast<int>(robot.getTemperature());
         telemetry << "|FLAGS=" << robot.getFlags() << ","

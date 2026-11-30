@@ -448,7 +448,7 @@ class SafetyContractTest(unittest.TestCase):
     def test_dds_discovery_matches_one_yaml_policy_in_every_container(self):
         compose = yaml.safe_load(COMPOSE_FILE.read_text(encoding='utf-8'))
         expected = compose['x-patrolbot-config']['ros_discovery_range']
-        self.assertIn(expected, ('LOCALHOST', 'SUBNET'))
+        self.assertEqual(expected, 'LOCALHOST')
         self.assertEqual(
             compose['x-common']['environment'][
                 'ROS_AUTOMATIC_DISCOVERY_RANGE'], expected)

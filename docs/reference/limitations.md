@@ -104,13 +104,8 @@ commands. Exactly one **MUST** be running; the deployed configuration uses the b
 
 ## Raw LAN DDS is not access-controlled
 
-The current Compose policy sets `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` for every
-runtime container. RViz and ROS CLI on the multicast-capable LAN can discover
-the graph, but DDS does not distinguish observation from control: command
-topics, services, actions, and `/initialpose` are exposed too.
-
-The one `x-patrolbot-config.ros_discovery_range` scalar in
-`docker/docker-compose.yml` switches every service between `SUBNET` and
-`LOCALHOST`. Set it to `LOCALHOST` whenever raw LAN discovery is unnecessary.
+The Compose policy sets `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` for every
+runtime container. Keep the graph on the Pi: raw DDS does not distinguish
+observation from control of topics, services, actions, or `/initialpose`.
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->

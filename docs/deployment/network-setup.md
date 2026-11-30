@@ -21,7 +21,7 @@ flowchart LR
         SBC <-->|"TCP :7272"| PI
     end
     subgraph PIHOST["Pi host namespace"]
-        ROS["ROS 2 containers\nSUBNET discovery"]
+        ROS["ROS 2 containers\nLOCALHOST discovery"]
         PI <-->|"host-network DDS"| ROS
     end
     OP["Operator"] -->|"SSH, dashboard, or raw DDS"| PI
@@ -73,26 +73,19 @@ server while the bridge is active.
 |---|---|---|
 | `ROS_DOMAIN_ID` | `0` | set by Compose/launch on Pi 5 |
 | Middleware | FastDDS | default |
-| Discovery | `SUBNET` (`ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET`) | one YAML anchor used by every Compose service |
+| Discovery | `LOCALHOST` (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`) | one YAML anchor used by every Compose service |
 
 Change only the scalar at the top of `docker/docker-compose.yml`:
 
 ```yaml
 x-patrolbot-config:
-  ros_discovery_range: &ros_discovery_range SUBNET  # or LOCALHOST
+  ros_discovery_range: &ros_discovery_range LOCALHOST
 ```
 
-`SUBNET` lets LAN RViz and ROS CLI discover the robot, but it also lets every
-DDS participant discover and publish to command topics and call actions and
-services. There is no authentication, authorization, or read-only boundary in
-raw DDS. Use `LOCALHOST` whenever that exposure is not explicitly required.
-
-This page and the checked-in Compose scalar describe the **current explicit
-SUBNET choice**, not a claim that LAN DDS is safe or authenticated. Historical
-audit recommendations to prefer `LOCALHOST` are security guidance, not evidence
-that the current stack is localhost-only. Dashboard credentials do not protect
-raw DDS. Any change to the discovery scalar is a separately reviewed deployment
-decision; documentation cleanup must not silently change runtime discovery.
+Raw DDS has no authentication, authorization, or read-only boundary.
+Keep discovery local to the Pi and use SSH or the authenticated dashboard for
+remote observation. If core and web bridge use separate release directories,
+both releases must set `LOCALHOST` before their containers are recreated.
 
 ```bash
 # Read-only status over the management channel:
@@ -101,9 +94,8 @@ ssh robot-pi2 'cd /home/ubuntu/patrolbot-repo && ./docker/status.sh'
 
 ## Remote visualization
 
-With the current `SUBNET` policy, RViz and ROS CLI work on the same multicast-capable LAN using
-`ROS_DOMAIN_ID=0`. Routed VPNs generally do not carry multicast and may still require a reviewed
-bridge or discovery-server design.
+Run ROS CLI observation on the Pi over SSH or use the dashboard. A LAN or VPN
+client cannot discover the Pi's local-only graph directly.
 
 The previous FastDDS Discovery Server experiment for VPN RViz was reverted on 2026-06-29. The unit
 file and old XML profiles may still exist as backups, but they are **not the current runtime state**:
@@ -112,7 +104,7 @@ file and old XML profiles may still exist as backups, but they are **not the cur
 |---|---|
 | `patrolbot-discovery.service` | on disk but disabled |
 | `FASTRTPS_DEFAULT_PROFILES_FILE` in ROS 2 services | not set |
-| Current discovery mode | LAN multicast (`SUBNET`) |
+| Current discovery mode | Pi-local (`LOCALHOST`) |
 
 The old discovery-server experiment is still not part of the current design.
 
@@ -122,7 +114,7 @@ The old discovery-server experiment is still not part of the current design.
 |---|---|---|
 | 7000 | SBC | socat → base serial (localhost use by ARIA) |
 | 7272 | SBC | telemetry server (Pi connects) |
-| DDS/RTPS | Pi and management LAN | unauthenticated ROS graph discovery and transport |
+| DDS/RTPS | Pi only | ROS graph discovery and transport |
 
 ## Checklist
 

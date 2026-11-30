@@ -16,7 +16,7 @@ day-one run-through is on [Quickstart](quickstart.md).
 |---|---|
 | **Raspberry Pi 5 main driver** | Ubuntu 24.04.4 LTS (`aarch64`), Docker + Compose |
 | **SBC** | C++ toolchain (`g++`, `make`), **ARIA/AriaCoda** at `/usr/local/Aria`, `socat` |
-| **Operator laptop** (optional) | SSH/dashboard client, or ROS 2 Jazzy-compatible RViz/CLI when YAML discovery is `SUBNET` |
+| **Operator laptop** (optional) | SSH or dashboard client |
 
 The SBC and main Pi 5 are already provisioned. You generally
 do **not** reinstall the OS or ROS; you build/deploy the PatrolBot packages on top.

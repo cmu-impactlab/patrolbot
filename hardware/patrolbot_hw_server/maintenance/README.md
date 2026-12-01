@@ -114,9 +114,25 @@ The canonical unit and drop-in under `../systemd/` are valid on systemd 229.
 The drop-in sends ARIA stdout/stderr to the journal and contains none of the
 unsupported direct-file append syntax.
 
-Install them as user `ros` before the already-scheduled server cutover:
+The user manager cannot order after the system manager's `socat-boot.service`.
+`start-server.sh` passively inspects IPv4 listeners for up to 20 seconds before
+execing ARIA. It accepts only `127.0.0.1:7000` or an IPv4 wildcard bind, using
+Xenial-compatible `ss -4 -lnt` (no `-H`) and coreutils `timeout`. It opens no
+client socket. The deadline kills the inspection process group, including a stuck inspector
+(plus process scheduling latency). A timeout or inspection failure exits 75; the unit's
+`RestartPreventExitStatus=75` prevents a later automatic acquisition of the
+serial relay. Diagnose the relay, then explicitly start the user unit during
+an authorized stationary window. Normal server exits retain `Restart=always`.
+The gate observes a socket, not its process identity or serial/hardware health;
+the listener can disappear between inspection and ARIA connect.
+
+Install the helper **before** the unit as user `ros` before the scheduled cutover:
 
 ```bash
+install -o ros -g ros -m 0755 \
+  hardware/patrolbot_hw_server/systemd/start-server.sh \
+  /home/ros/patrolbot_hw_server/start-server.sh
+install -d -o ros -g ros -m 0755 /home/ros/.config/systemd/user
 install -o ros -g ros -m 0644 \
   hardware/patrolbot_hw_server/systemd/patrolbot-server.service \
   /home/ros/.config/systemd/user/patrolbot-server.service

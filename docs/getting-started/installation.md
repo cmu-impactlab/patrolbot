@@ -16,7 +16,7 @@ day-one run-through is on [Quickstart](quickstart.md).
 |---|---|
 | **Raspberry Pi 5 main driver** | Ubuntu 24.04.4 LTS (`aarch64`), Docker + Compose |
 | **SBC** | C++ toolchain (`g++`, `make`), **ARIA/AriaCoda** at `/usr/local/Aria`, `socat` |
-| **Operator laptop** (optional) | SSH/dashboard client, or ROS 2 Jazzy-compatible RViz/CLI when YAML discovery is `SUBNET` |
+| **Operator laptop** (optional) | SSH or dashboard client |
 
 The SBC and main Pi 5 are already provisioned. You generally
 do **not** reinstall the OS or ROS; you build/deploy the PatrolBot packages on top.
@@ -48,12 +48,11 @@ with a plain `Makefile` (no ROS, no colcon). See
 |---|---|---|
 | Pi 5 | `robot-pi2` / `ubuntu@patrolbot-ros2` | Main Docker driver |
 | SBC | `robot-sbc` / `ros@172.20.87.231` | Hardware server; Pi runtime endpoint is `10.0.0.1:7272` |
-| Pi 5 and operator | management network | SSH/dashboard, plus raw ROS 2 DDS when the Compose YAML policy is `SUBNET` |
+| Pi 5 and operator | management network | SSH and dashboard |
 
 !!! note "Operator access"
-    One scalar in `docker/docker-compose.yml` selects `SUBNET` or `LOCALHOST` for every runtime
-    container. `SUBNET` exposes the complete unauthenticated graph to the LAN; `LOCALHOST`
-    confines it to the Pi. See [Remote Operation](../deployment/remote-operation.md).
+    `docker/docker-compose.yml` sets `LOCALHOST` for every runtime container.
+    See [Remote Operation](../deployment/remote-operation.md).
 
 ## Documentation toolchain (this site)
 

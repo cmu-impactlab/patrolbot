@@ -149,10 +149,8 @@ It is cleared only by an explicit `/patrolbot/dock_reset`. Nothing clears it aut
 
 ## RViz or `ros2` CLI on a laptop sees nothing
 
-Check that the Compose YAML discovery scalar is `SUBNET`, the client uses
-`ROS_DOMAIN_ID=0`, and the client network carries multicast. The current
-`SUBNET` policy exposes the full unauthenticated graph, including command
-endpoints. If the scalar is `LOCALHOST`, an empty external graph is expected.
+With the `LOCALHOST` discovery policy, an empty graph on the laptop is
+expected. Run ROS CLI observation on the Pi over SSH, or use the dashboard.
 
 ## The robot reports front bumper contact while docked
 

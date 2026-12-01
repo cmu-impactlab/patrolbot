@@ -30,9 +30,8 @@ Short answers with links to the full story.
 ## "It's not working"
 
 **RViz shows nothing / "Frame map does not exist."**
-: The current `SUBNET` YAML policy permits same-LAN discovery. Check
-  `ROS_DOMAIN_ID=0`, matching interfaces, and multicast; routed VPNs may still
-  block discovery. Verify `/scan` and provide a pose only through an authorized
+: DDS discovery stays on the Pi. From a laptop, use SSH for ROS diagnostics
+  or the dashboard. Verify `/scan` and provide a pose only through an authorized
   interface. See [Remote Operation](deployment/remote-operation.md) and
   [Debugging](development/debugging.md#frame-map-does-not-exist--blank-map-in-rviz).
 

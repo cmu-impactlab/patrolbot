@@ -759,8 +759,12 @@ class SafetyContractTest(unittest.TestCase):
         unit_text = SERVER_UNIT_FILE.read_text(encoding='utf-8')
         dropin_text = SERVER_LOG_DROPIN_FILE.read_text(encoding='utf-8')
         self.assertIn(
-            'ExecStart=/home/ros/patrolbot_hw_server/patrolbot_server '
-            '-rh 127.0.0.1 -rrtp 7000', unit_text)
+            'ExecStart=/home/ros/patrolbot_hw_server/start-server.sh', unit_text)
+        start_text = (SERVER_UNIT_FILE.parent / 'start-server.sh').read_text(
+            encoding='utf-8')
+        self.assertIn(
+            'exec /home/ros/patrolbot_hw_server/patrolbot_server '
+            '-rh 127.0.0.1 -rrtp 7000', start_text)
         self.assertIn('Restart=always', unit_text)
         self.assertIn('StandardOutput=journal', dropin_text)
         self.assertIn('StandardError=journal', dropin_text)

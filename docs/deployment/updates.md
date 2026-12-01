@@ -65,6 +65,11 @@ For an existing bind-mounted file, restart only `bringup`, `bridge`, or
     one. That check needs the SBC reachable and is the reason the staged-build discipline below
     is mandatory rather than advisory. `test_motors.cpp` exists on the SBC but not in the repo.
 
+The startup helper and canonical user unit are part of the deployment. Back
+up the installed unit, drop-in and helper (record an absent helper on older
+installs) alongside the binary. Restore these exact files and reload the user
+manager if rolling back this startup fix. Do not replace the system relay unit.
+
 ### 1. Capture the rollback artifact (the binary, not the source)
 
 ```bash
@@ -84,7 +89,7 @@ ssh robot-sbc 'sha256sum /home/ros/patrolbot_hw_server/patrolbot_server;
 ```bash
 cd hardware/patrolbot_hw_server
 ssh robot-sbc "mkdir -p /home/ros/patrolbot-builds/$STAMP/tests"
-tar cf - Makefile *.cpp *.hpp *.conf tests/*.cpp \
+tar cf - Makefile *.cpp *.hpp *.conf tests/*.cpp systemd \
   | ssh robot-sbc "cd /home/ros/patrolbot-builds/$STAMP && tar xf -"
 ```
 
@@ -115,6 +120,15 @@ ssh robot-sbc "cp /home/ros/patrolbot-builds/$STAMP/undock_profile.conf \
 ssh robot-sbc "cd /home/ros/patrolbot-builds/$STAMP && \
   cp Makefile *.cpp *.hpp /home/ros/patrolbot_hw_server/ && \
   cp tests/*.cpp /home/ros/patrolbot_hw_server/tests/"
+ssh robot-sbc "cd /home/ros/patrolbot-builds/$STAMP && \
+  install -o ros -g ros -m 0755 systemd/start-server.sh \
+    /home/ros/patrolbot_hw_server/start-server.sh && \
+  install -d -m 0755 /home/ros/.config/systemd/user/patrolbot-server.service.d && \
+  install -m 0644 systemd/patrolbot-server.service \
+    /home/ros/.config/systemd/user/patrolbot-server.service && \
+  install -m 0644 systemd/patrolbot-server.service.d/log.conf \
+    /home/ros/.config/systemd/user/patrolbot-server.service.d/log.conf && \
+  systemctl --user daemon-reload"
 ssh robot-sbc "systemctl --user stop patrolbot-server.service && \
   install -o ros -g ros -m 755 /home/ros/patrolbot-builds/$STAMP/patrolbot_server \
     /home/ros/patrolbot_hw_server/patrolbot_server.new && \
@@ -128,12 +142,28 @@ Copying the sources back in step 4 is what stops the drift above from recurring.
 Stop **only** `patrolbot-server.service`. Do not restart `socat-boot.service`, do not change
 serial state, and never run a second process on port 7272 — the base connection is single-owner.
 
+The unit passively waits up to 20 seconds for an IPv4 listener reachable at
+`127.0.0.1:7000`, then execs ARIA. Failure exits 75 without automatic retry;
+inspect the relay and explicitly start the server only in the authorized
+window. The check neither connects to nor restarts socat. It proves listener
+presence only, not relay identity or serial health. The full install procedure is in
+`hardware/patrolbot_hw_server/maintenance/README.md` section 3.
+
 ### 5. Verify, stationary
 
 ```bash
+ssh robot-sbc 'ss -4 -lnt'  # passively confirm the SBC IPv4 :7272 listener
 ssh robot-sbc 'systemctl --user status patrolbot-server.service --no-pager -l | tail -20'
 ssh robot-sbc 'journalctl --no-pager -t patrolbot_server --since "-2 min" | tail -20'
 ```
+
+`systemctl --user start` returns before the main-process wait and ARIA
+initialization finish. For a coordinated cutover, keep Pi core stopped until
+bounded passive inspection on the SBC confirms its IPv4 `:7272` listener on
+`10.0.0.1` or a wildcard bind. Do not use a TCP connecting probe: the server is
+single-client. If the deadline expires, stop and use the prepared rollback.
+The fixed reset helper still reports systemd restart completion only; it does
+not gate Pi restart on `:7272`, and is outside this unit-startup fix.
 
 Expect `PatrolBot text server listening on port 7272`, an `Undock profile loaded … commissioned=`
 line, and `Pi connected` within ~3 s as the bridge reconnects on its own. Then confirm the Pi sees

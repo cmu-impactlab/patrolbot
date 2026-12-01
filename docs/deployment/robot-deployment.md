@@ -34,7 +34,7 @@ Docker starts the Pi containers at boot with `restart: unless-stopped`.
 |---|---|---|---|
 | `patrolbot-wired-ip.service` | system | `/usr/local/bin/enp2s5-static-ip.sh` | keep `10.0.0.1/24` applied to `enp2s5`; `Restart=always` |
 | `socat-boot.service` | system | `socat file:/dev/ttyS0,b9600,raw,echo=0 tcp4-listen:7000,reuseaddr` (via `socat_loop.sh`) | expose the base serial port as TCP:7000 |
-| `patrolbot-server.service` | user (`ros`) | `patrolbot_server -rh 127.0.0.1 -rrtp 7000` | ARIA server, listens on :7272 |
+| `patrolbot-server.service` | user (`ros`) | `start-server.sh` → `patrolbot_server -rh 127.0.0.1 -rrtp 7000` | ARIA server, listens on :7272 |
 
 **One-time setup:** `sudo loginctl enable-linger ros`. This is recorded as done in the SBC
 architecture notes, so `patrolbot-server.service` starts at boot without a login session.
@@ -75,7 +75,8 @@ ssh robot-pi2 'docker logs -f patrolbot-bridge'
 ## First-time deployment checklist
 
 1. **SBC:** build and test `patrolbot_server` with `make -B test` and `make -B patrolbot_server`, install the two system units plus
-   the user server unit, `sudo loginctl enable-linger ros`,
+   the executable `start-server.sh` helper and user server unit/drop-in using
+   `hardware/patrolbot_hw_server/maintenance/README.md` section 3, then `sudo loginctl enable-linger ros`,
    reboot, confirm :7272 is listening.
 2. **Pi 5:** configure `eth0` as `10.0.0.2/24`, build an immutable image revision,
    and start the three Compose services.

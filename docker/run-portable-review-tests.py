@@ -36,6 +36,7 @@ EXCLUDED = {
     'test_pep257.py',
 }
 GROUPS = (
+    'hardware/patrolbot_hw_server/tests',
     'contracts',
     'ros2_ws/src/patrolbot_bridge/test',
     'ros2_ws/src/patrolbot_navigation/test',

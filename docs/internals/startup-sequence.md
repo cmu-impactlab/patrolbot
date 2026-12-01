@@ -42,9 +42,13 @@ sequenceDiagram
 
 1. `patrolbot-wired-ip.service` (system) keeps `10.0.0.1/24` applied to `enp2s5`.
 2. `socat-boot.service` (system) opens `/dev/ttyS0` and exposes it as `TCP:7000`.
-3. `patrolbot-server.service` (user) runs `patrolbot_server -rh 127.0.0.1 -rrtp 7000`: ARIA
+3. `patrolbot-server.service` (user) passively waits at most 20 s for an IPv4
+   listener on `127.0.0.1:7000` (or a wildcard bind), then runs `patrolbot_server -rh 127.0.0.1 -rrtp 7000`: ARIA
    connects to the base (via socat) and the SICK laser, disables motors, enables sonar, and listens
-   on `:7272`.
+   on `:7272`. Missing relay or failed inspection exits 75 without automatic
+   retry; investigate before an explicit stationary restart. System and user
+   managers have no cross-manager ordering dependency. Listener inspection
+   does not verify relay identity or hardware health.
 
 If the SBC endpoint is temporarily unavailable when the Pi starts, nothing breaks — the bridge
 just retries every 3 s.

@@ -28,8 +28,12 @@ printf x >> "$TEST_DIR/polls"
     executable('sleep', 'exec /bin/sleep 0.02\n')
     # The production deadline is tested once in real time; other failure cases
     # use a short deadline while asserting the production timeout argument.
-    executable('timeout', '[ "$1 $2 $3" = "-s KILL 20" ] || exit 99\nshift 3\nexec ' +
-               shutil.which('timeout') + (' -s KILL 20' if real_bound else ' -s KILL 0.3') + ' "$@"\n')
+    deadline = '20' if real_bound else '0.3'
+    for name in ('timeout', 'gnutimeout'):
+        command = shutil.which(name)
+        if command:
+            executable(name, '[ "$1 $2 $3" = "-s KILL 20" ] || exit 99\nshift 3\n'
+                       f'exec "{command}" -s KILL {deadline} "$@"\n')
     (tmp_path / 'output').write_text(output)
     script = (SYSTEMD / 'start-server.sh').read_text().replace(
         'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
@@ -92,4 +96,4 @@ def test_unit_uses_main_process_gate_and_suppresses_timeout_retry():
     script = (SYSTEMD / 'start-server.sh').read_text()
     assert (SYSTEMD / 'start-server.sh').stat().st_mode & 0o111
     assert 'ss -4 -lnt' in script
-    assert 'timeout -s KILL 20 /bin/sh' in script
+    assert '-s KILL 20 /bin/sh' in script

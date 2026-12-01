@@ -3,8 +3,14 @@
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-# Kill the inspection group at the deadline, including stuck descendants.
-if ! timeout -s KILL 20 /bin/sh -c '
+# GNU timeout kills the inspection group, including stuck descendants.
+# Xenial calls it timeout; newer Ubuntu can install it as gnutimeout.
+deadline_command=timeout
+if command -v gnutimeout >/dev/null 2>&1; then
+    deadline_command=gnutimeout
+fi
+
+if ! "$deadline_command" -s KILL 20 /bin/sh -c '
     until listeners=$(ss -4 -lnt) && printf "%s\n" "$listeners" | awk '\''
         $1 == "LISTEN" && ($4 == "127.0.0.1:7000" ||
                            $4 == "0.0.0.0:7000" || $4 == "*:7000") { found = 1 }

@@ -117,8 +117,9 @@ unsupported direct-file append syntax.
 The user manager cannot order after the system manager's `socat-boot.service`.
 `start-server.sh` passively inspects IPv4 listeners for up to 20 seconds before
 execing ARIA. It accepts only `127.0.0.1:7000` or an IPv4 wildcard bind, using
-Xenial-compatible `ss -4 -lnt` (no `-H`) and coreutils `timeout`. It opens no
-client socket. The deadline kills the inspection process group, including a stuck inspector
+Xenial-compatible `ss -4 -lnt` (no `-H`) and GNU `timeout` (`gnutimeout`
+when installed under that name). It opens no client socket. The deadline
+kills the inspection process group, including a stuck inspector
 (plus process scheduling latency). A timeout or inspection failure exits 75; the unit's
 `RestartPreventExitStatus=75` prevents a later automatic acquisition of the
 serial relay. Diagnose the relay, then explicitly start the user unit during

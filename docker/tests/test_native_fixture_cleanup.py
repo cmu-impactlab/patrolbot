@@ -977,8 +977,9 @@ def test_sonar_helper_direct_fixture_startup_and_cleanup(
         assert fallback.is_dir()
         return fixture_log_path(name, fallback)
 
-    namespace = dict(fixture_log_path=log_path, rclpy=object(), NativeFixture=Mock(
-        side_effect=RuntimeError('native startup reached')))
+    package_prefix = Mock(return_value='/test-installed-nav2')
+    namespace = dict(Path=Path, get_package_prefix=package_prefix, fixture_log_path=log_path,
+                     rclpy=object(), NativeFixture=Mock(side_effect=RuntimeError('native startup reached')))
     exec(compile(tree, str(source), 'exec'), namespace)
     fixture = namespace['monitor']
     if cleanup_fails:
@@ -1008,6 +1009,8 @@ def test_sonar_helper_direct_fixture_startup_and_cleanup(
     with pytest.raises(RuntimeError, match=(
             'fixture cleanup failed' if cleanup_fails else 'native startup reached')):
         exec(compile(tree, str(helper), 'exec'), namespace)
+    if not cleanup_fails:
+        package_prefix.assert_called_once_with('nav2_collision_monitor')
     assert scratch_paths and all(not path.exists() for path in scratch_paths)
     assert (logs / 'collision_monitor.log').exists()
     assert alarms == [30, 0]

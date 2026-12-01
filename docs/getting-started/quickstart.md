@@ -54,10 +54,9 @@ Expected stationary invariants include:
 
 ## 3. Operator access
 
-The current Compose YAML policy is `SUBNET`, so a laptop on the same
-multicast-capable LAN can discover the full graph with `ROS_DOMAIN_ID=0`.
-This includes unauthenticated command topics, services, and actions—not only
-telemetry. See [Remote Operation](../deployment/remote-operation.md).
+Compose keeps DDS discovery on the Pi. For remote observation, use the
+dashboard or SSH to run ROS tools on the Pi. See
+[Remote Operation](../deployment/remote-operation.md).
 
 Dashboard telemetry does not itself authorize commands. Initial pose, goals,
 charge release, motor enable, and velocity are separate state-changing

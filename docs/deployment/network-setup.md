@@ -1,6 +1,6 @@
 ---
 title: Network Setup
-description: PatrolBot's dedicated SBC link and configurable ROS 2 LAN discovery policy.
+description: PatrolBot's dedicated SBC link and Pi-local ROS 2 discovery.
 ---
 
 # Network Setup
@@ -10,8 +10,7 @@ see the robot" confusion:
 
 1. **SBC ↔ Pi:** a dedicated Ethernet link (`10.0.0.1/24` SBC,
    `10.0.0.2/24` Pi) carrying a single TCP socket on port 7272.
-2. **ROS 2 DDS:** Fast DDS discovery is controlled by one Compose YAML setting. The current
-   `SUBNET` policy exposes the complete ROS graph to the management LAN.
+2. **ROS 2 DDS:** One Compose setting keeps Fast DDS discovery on the Pi.
 
 ```mermaid
 flowchart LR
@@ -24,8 +23,7 @@ flowchart LR
         ROS["ROS 2 containers\nLOCALHOST discovery"]
         PI <-->|"host-network DDS"| ROS
     end
-    OP["Operator"] -->|"SSH, dashboard, or raw DDS"| PI
-    LAN["Management LAN DDS participant"] <-->|"topics, services, actions"| ROS
+    OP["Operator"] -->|"SSH or dashboard"| PI
 ```
 
 ## The SBC ↔ Pi link

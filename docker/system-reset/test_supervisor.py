@@ -302,14 +302,19 @@ def test_sbc_ssh_timeout_allows_remote_deadline_and_connection_setup():
 
 
 def test_sbc_inspector_with_isolated_local_passive_socket(sbc_wrapper, tmp_path):
-    # Bind/listen only: no connection to this socket or any robot endpoint.
+    inspector = shutil.which('ss')
+    if inspector is None:
+        pytest.skip('real passive inspection requires iproute2')
+    # Keep the fixture loopback-only; map its address to the SBC endpoint
+    # while leaving the kernel-reported process ownership unchanged.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(('0.0.0.0', 0))
+        listener.bind(('127.0.0.1', 0))
         listener.listen(1)
         port = listener.getsockname()[1]
         (tmp_path / 'state').write_text(f'ActiveState=active\nMainPID={os.getpid()}\n')
         (tmp_path / 'ss').write_text('#!/bin/sh\n[ "$*" = "-4 -lntp" ] || exit 99\n' +
-            f'{shutil.which("ss")} -4 -lntp "sport = :{port}" | sed "s/:{port} /:7272 /g"\n')
+            f'{inspector} -4 -lntp "sport = :{port}" | '
+            f'sed "s/127[.]0[.]0[.]1:{port} /10.0.0.1:7272 /"\n')
         assert sbc_wrapper().returncode == 0
 
 

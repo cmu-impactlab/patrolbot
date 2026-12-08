@@ -212,7 +212,7 @@ class PatrolBotBridge(Node):
             if (os.environ.get('PATROLBOT_ISOLATED_TEST') != '1'
                     or set(os.listdir('/sys/class/net')) != {'lo'}
                     or self.server_ip != '127.0.0.1'
-                    or not 0 < self.server_port <= 65535 or self.server_port == 7272):
+                    or not 0 < self.server_port <= 65535 or self.server_port in (7000, 7272)):
                 raise ValueError('drive generation fixture requires isolated loopback and a test port')
             self._drive_generations = DriveGenerations(self, test_drive_authority)
         self.CONNECT_TIMEOUT = float(self.get_parameter('connect_timeout').value)
@@ -2476,6 +2476,8 @@ class PatrolBotBridge(Node):
     def destroy_node(self):
         if self._workers_stopped:
             return
+        if self._drive_generations is not None:
+            self._drive_generations.stop_peer_watch()
         self._stop_event.set()
         self._manual_undock.destroy()
         self._undock_turn.destroy()

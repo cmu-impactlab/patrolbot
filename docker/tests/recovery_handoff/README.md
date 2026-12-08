@@ -107,3 +107,20 @@ still attribute a subscription, not a DDS publisher. No DDS authentication or
 production action-ingress protection is provided. Normal construction remains
 off, and enabling this adapter still requires the existing isolated loopback
 checks and a nonproduction port.
+
+## Optional peer-loss and restart suite
+
+```sh
+bash docker/tests/recovery_handoff/run.sh IMAGE INTERFACE_INSTALL NEW_EVIDENCE_DIRECTORY --peer-loss
+```
+
+This only runs in the isolated test lane with a fake SBC. The peer
+shutdown, TCP replacement, and 60-second deadline cases distinguish
+closing admission, completion of a local TCP write, and the fake peer
+reading a zero frame. Fake odometry reports zero throughout and does not
+measure stopping. The restart marker keeps a new bridge instance closed
+when it reuses the same test state directory. There is no release API.
+
+In the deadline case the test injects the typed result for the exact
+admitted FollowPath child, then attempts BackUp first. The watchdog is
+not wired to production Nav2 action results or qualified progress.

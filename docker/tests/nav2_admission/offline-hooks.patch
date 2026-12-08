@@ -1,0 +1,150 @@
+--- a/nav2_util/include/nav2_util/simple_action_server.hpp
++++ b/nav2_util/include/nav2_util/simple_action_server.hpp
+@@ -15,6 +15,7 @@
+ #ifndef NAV2_UTIL__SIMPLE_ACTION_SERVER_HPP_
+ #define NAV2_UTIL__SIMPLE_ACTION_SERVER_HPP_
+
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -42,6 +43,25 @@
+   // own exceptions, but if for some reason one is thrown, it will be caught
+   // in SimpleActionServer and terminate the action itself.
+   typedef std::function<void ()> ExecuteCallback;
++
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++  using Admission = std::function<bool()>;
++  void set_admission_factory(std::function<Admission()> factory)
++  {
++    std::lock_guard<std::recursive_mutex> lock(update_mutex_);
++    if (server_active_) {throw std::logic_error("install admission before activation");}
++    admission_factory_ = std::move(factory);
++  }
++
++  bool admitted(const rclcpp_action::GoalUUID & uuid)
++  {
++    return !admission_factory_ ||
++           (admissions_.count(uuid) && admissions_.at(uuid)());
++  }
++  std::function<Admission()> admission_factory_;
++  // shortcut: bounded fixture tombstones, use owned terminal cleanup before production.
++  std::map<rclcpp_action::GoalUUID, Admission> admissions_;
++#endif
+
+   // Callback function to notify the user that an exception was thrown that
+   // the simple action server caught (or another failure) and the action was
+@@ -144,7 +164,7 @@
+    * @return GoalResponse response of the goal processed
+    */
+   rclcpp_action::GoalResponse handle_goal(
+-    const rclcpp_action::GoalUUID & /*uuid*/,
++    const rclcpp_action::GoalUUID & uuid,
+     std::shared_ptr<const typename ActionT::Goal>/*goal*/)
+   {
+     std::lock_guard<std::recursive_mutex> lock(update_mutex_);
+@@ -156,6 +176,15 @@
+       return rclcpp_action::GoalResponse::REJECT;
+     }
+
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++    if (admission_factory_) {
++      auto admission = admission_factory_();
++      if (!admission || !admission()) {return rclcpp_action::GoalResponse::REJECT;}
++      admissions_[uuid] = std::move(admission);
++    }
++#else
++    (void)uuid;
++#endif
+     debug_msg("Received request for goal acceptance");
+     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+   }
+@@ -200,6 +229,9 @@
+   void handle_accepted(const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> handle)
+   {
+     std::lock_guard<std::recursive_mutex> lock(update_mutex_);
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++    if (!admitted(handle->get_goal_id())) {handle->abort(empty_result()); return;}
++#endif
+     debug_msg("Receiving a new goal");
+
+     if (is_active(current_handle_) || is_running()) {
+@@ -239,6 +271,12 @@
+   void work()
+   {
+     while (rclcpp::ok() && !stop_execution_ && is_active(current_handle_)) {
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++      {
++        std::lock_guard<std::recursive_mutex> lock(update_mutex_);
++        if (!admitted(current_handle_->get_goal_id())) {terminate_all(); break;}
++      }
++#endif
+       debug_msg("Executing the goal...");
+       try {
+         execute_callback_();
+@@ -369,6 +407,13 @@
+       return std::shared_ptr<const typename ActionT::Goal>();
+     }
+
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++    if (!admitted(pending_handle_->get_goal_id())) {
++      terminate(pending_handle_);
++      preempt_requested_ = false;
++      return current_handle_ ? current_handle_->get_goal() : nullptr;
++    }
++#endif
+     if (is_active(current_handle_) && current_handle_ != pending_handle_) {
+       debug_msg("Cancelling the previous goal");
+       current_handle_->abort(empty_result());
+--- a/nav2_behavior_tree/include/nav2_behavior_tree/bt_action_node.hpp
++++ b/nav2_behavior_tree/include/nav2_behavior_tree/bt_action_node.hpp
+@@ -81,6 +81,16 @@
+     // Give the derive class a chance to do any initialization
+     RCLCPP_DEBUG(node_->get_logger(), "\"%s\" BtActionNode initialized", xml_tag_name.c_str());
+   }
++
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++  using Admission = std::function<bool()>;
++  void set_dispatch_reservation(std::function<Admission()> reserve)
++  {
++    reserve_dispatch_ = std::move(reserve);
++  }
++  std::function<Admission()> reserve_dispatch_;
++  Admission dispatch_admission_;
++#endif
+
+   BtActionNode() = delete;
+
+@@ -397,6 +407,19 @@
+         emitWakeUpSignal();
+       };
+
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++    if (reserve_dispatch_) {
++      dispatch_admission_ = reserve_dispatch_();
++      if (!dispatch_admission_ || !dispatch_admission_()) {
++        throw std::runtime_error("offline dispatch reservation refused");
++      }
++      // Capture the reservation, not the BT node: timeout/halt can drop its future.
++      send_goal_options.goal_response_callback =
++        [check = dispatch_admission_, client = action_client_](auto handle) {
++          if (handle && !check()) {client->async_cancel_goal(handle);}
++        };
++    }
++#endif
+     future_goal_handle_ = std::make_shared<
+       std::shared_future<typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr>>(
+       action_client_->async_send_goal(goal_, send_goal_options));
+@@ -430,6 +453,12 @@
+     }
+
+     if (result == rclcpp::FutureReturnCode::SUCCESS) {
++#ifdef PATROLBOT_OFFLINE_ADMISSION
++      if (dispatch_admission_ && !dispatch_admission_()) {
++        future_goal_handle_.reset();
++        throw std::runtime_error("offline delayed response refused");
++      }
++#endif
+       goal_handle_ = future_goal_handle_->get();
+       future_goal_handle_.reset();
+       if (!goal_handle_) {

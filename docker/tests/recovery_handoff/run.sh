@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 3 ]]; then
-    printf 'Usage: bash %s CACHED_IMAGE INTERFACE_INSTALL NEW_EVIDENCE_DIRECTORY\n' "$0" >&2
+if [[ $# != 3 && ! ( $# == 4 && $4 == --peer-loss ) ]]; then
+    printf 'Usage: bash %s CACHED_IMAGE INTERFACE_INSTALL NEW_EVIDENCE_DIRECTORY [--peer-loss]\n' "$0" >&2
     exit 2
 fi
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -13,7 +13,13 @@ image=$("${docker[@]}" image inspect --format '{{.Id}}' "$1")
 printf '%s\n' "$image" > "$out/image-id.txt"
 git -C "$root" rev-parse HEAD > "$out/source-head.txt"
 printf '%s\n' "$interfaces" > "$out/interface-install.txt"
-sha256sum "$root/docker/tests/recovery_handoff/"{integration_generation_handoff.py,run.sh} \
+tests=(docker/tests/recovery_handoff/integration_generation_handoff.py)
+if [[ ${4:-} == --peer-loss ]]; then
+    tests=(docker/tests/recovery_handoff/integration_drive_peer_wire.py
+        ros2_ws/src/patrolbot_bridge/test/test_drive_peer_boundary.py
+        ros2_ws/src/patrolbot_bridge/test/test_drive_generations.py)
+fi
+sha256sum "${tests[@]/#/$root/}" "$root/docker/tests/recovery_handoff/run.sh" \
     "$root/ros2_ws/src/patrolbot_bridge/patrolbot_bridge/bridge_node.py" \
     "$root/ros2_ws/src/patrolbot_bridge/patrolbot_bridge/drive_generations.py" \
     "$root/ros2_ws/src/patrolbot_bridge/test/test_fake_sbc_integration.py" \
@@ -31,10 +37,10 @@ rc=0
     --mount "type=bind,src=$out,dst=/out" --entrypoint /entrypoint.sh "$image" bash -ec '
     source /interfaces/local_setup.bash
     export PYTHONPATH=/validation/ros2_ws/src/patrolbot_bridge:$PYTHONPATH
-    exec timeout --kill-after=5s 120s python3 -m pytest -p no:cacheprovider -v \
-        /validation/docker/tests/recovery_handoff/integration_generation_handoff.py \
-        --junitxml=/out/junit.xml
-' > "$out/container.log" 2>&1 || rc=$?
+    cd /validation
+    exec timeout --kill-after=5s 120s python3 -m pytest -p no:cacheprovider -vs \
+        --junitxml=/out/junit.xml "$@"
+' bash "${tests[@]}" > "$out/container.log" 2>&1 || rc=$?
 printf '%s\n' "$rc" > "$out/returncode"
 cat "$out/container.log"
 exit "$rc"

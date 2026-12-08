@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+project(patrolbot_offline_admission LANGUAGES CXX)
+find_package(ament_cmake REQUIRED)
+find_package(nav2_behavior_tree REQUIRED)
+find_package(nav2_util REQUIRED)
+find_package(nav2_msgs REQUIRED)
+add_executable(admission_probe admission_probe.cpp)
+target_compile_features(admission_probe PRIVATE cxx_std_17)
+target_compile_options(admission_probe PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+target_compile_definitions(admission_probe PRIVATE PATROLBOT_OFFLINE_ADMISSION)
+target_include_directories(admission_probe BEFORE PRIVATE
+  ${NAV2_SOURCE}/nav2_behavior_tree/include ${NAV2_SOURCE}/nav2_util/include)
+ament_target_dependencies(admission_probe nav2_behavior_tree nav2_util nav2_msgs)

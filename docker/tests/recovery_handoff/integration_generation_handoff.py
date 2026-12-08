@@ -19,6 +19,7 @@ from test_collision_monitor_integration import CollisionHarness
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import TransformStamped, Twist
 from lifecycle_msgs.srv import ChangeState, GetState
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool
@@ -82,32 +83,6 @@ class FixtureHandoff:
             return True
 
 
-def transition(client, graph, node, change):
-    service = client.create_client(ChangeState, f'/{graph}/{node}/change_state')
-    state = client.create_client(GetState, f'/{graph}/{node}/get_state')
-    try:
-        assert service.wait_for_service(timeout_sec=8.), node
-        request = ChangeState.Request()
-        request.transition.id = change
-        future = service.call_async(request)
-        if wait_until(future.done, timeout=2.):
-            assert future.result().success, (graph, node, change)
-        else:
-            future.cancel()
-        expected = {1: 2, 3: 3, 4: 2, 2: 1}[change]
-        # State readback tolerates a lost lifecycle reply without retrying the mutation.
-        for _ in range(3):
-            observed = state.call_async(GetState.Request())
-            if wait_until(observed.done, timeout=1.):
-                assert observed.result().current_state.id == expected, (graph, node, change)
-                return
-            observed.cancel()
-        pytest.fail(f'{graph}/{node} did not confirm lifecycle state {expected}')
-    finally:
-        client.destroy_client(service)
-        client.destroy_client(state)
-
-
 def stop(process):
     assert process.poll() is None, process.returncode
     process.terminate()
@@ -117,6 +92,46 @@ def stop(process):
         process.kill()
         process.wait(timeout=5.)
         pytest.fail(f'ROS child needed a forced kill: {process.args[0]}')
+
+
+def lifecycle_driver(client, path):
+    # Keep these handles until the executor stops. Destroying them while
+    # the executor is rebuilding its wait set can race that wait set.
+    group = MutuallyExclusiveCallbackGroup()
+    service = client.create_client(ChangeState, path + '/change_state', callback_group=group)
+    state = client.create_client(GetState, path + '/get_state', callback_group=group)
+    assert service.wait_for_service(timeout_sec=8.) and state.wait_for_service(timeout_sec=8.), path
+
+    def read_state():
+        for _ in range(5):
+            observed = state.call_async(GetState.Request())
+            if wait_until(observed.done, timeout=1.):
+                return observed.result().current_state.id
+            observed.cancel()
+        pytest.fail(f'{path}: no lifecycle state response')
+
+    def transition(change):
+        prior, expected = {1: (1, 2), 3: (2, 3), 4: (3, 2), 2: (2, 1)}[change]
+        assert read_state() == prior, (path, change, prior)
+        for _ in range(2):
+            request = ChangeState.Request()
+            request.transition.id = change
+            future = service.call_async(request)
+            replied = wait_until(future.done, timeout=2.)
+            if replied:
+                assert future.result().success, (path, change)
+            else:
+                future.cancel()
+            observed = read_state()
+            if observed == expected:
+                return
+            # Confirm the original state again before retrying a mutation
+            # whose reply was lost. An unknown/intermediate state fails.
+            assert not replied and observed == prior and read_state() == prior, (
+                path, change, observed, expected)
+        pytest.fail(f'{path} did not confirm lifecycle state {expected}')
+
+    return transition
 
 
 def start_graph(stack, client, graph, output, *, scan='/scan', sonar='/sonar'):
@@ -149,10 +164,11 @@ def start_graph(stack, client, graph, output, *, scan='/scan', sonar='/sonar'):
             process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         stack.callback(stop, process)
         if lifecycle:
-            transition(client, graph, name, 1)
-            stack.callback(transition, client, graph, name, 2)
-            transition(client, graph, name, 3)
-            stack.callback(transition, client, graph, name, 4)
+            transition = lifecycle_driver(client, f'/{graph}/{name}')
+            transition(1)
+            stack.callback(transition, 2)
+            transition(3)
+            stack.callback(transition, 4)
 
 
 def velocity(line):

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import UUID, uuid4
 
 import pytest
 import yaml
@@ -20,11 +21,15 @@ from test_collision_monitor_integration import CollisionHarness
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import TransformStamped, Twist
 from lifecycle_msgs.srv import ChangeState, GetState
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from nav2_msgs.action import FollowPath
+from patrolbot_bridge.drive_generations import ManualOwner, NavigationOwner
+from rclpy.action import ActionClient, ActionServer
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool
 from tf2_ros import StaticTransformBroadcaster
+from unique_identifier_msgs.msg import UUID as GoalUUID
 
 
 def stop(process):
@@ -128,8 +133,9 @@ def isolated_handoff(tmp_path, monkeypatch):
     monkeypatch.setenv('PATROLBOT_STATE_DIR', str(tmp_path))
     # Keep the production TCP timeout while both real graphs activate. The
     # replacement tests explicitly drop the socket instead of waiting for it.
-    with build_harness(receive_timeout=3.0, test_drive_generations=True) as resources:
-        yield resources
+    authority = object()
+    with build_harness(receive_timeout=3.0, test_drive_authority=authority) as resources:
+        yield (*resources, authority)
 
 
 @pytest.mark.parametrize('fresh_forward', [False, True], ids=['turn', 'lower-forward'])
@@ -144,12 +150,13 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
     handled = threading.Event()
 
     with ExitStack() as fixture:
-        fake, bridge, client, _executor = isolated_handoff
+        fake, bridge, client, _executor, authority = isolated_handoff
         fixture.callback(release.set)
         handoff = bridge._drive_generations
-        old = handoff.begin()
+        owner = NavigationOwner(uuid4(), uuid4())
+        old = handoff.begin(authority, owner, 'old')
         assert old is not None
-        fresh = None
+        manual = ManualOwner('physical')
         session = bridge._session_generation
         publishers = {
             'producer': client.create_publisher(Twist, '/old/input/nav_controller', 10),
@@ -187,7 +194,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
         capture = threading.Event()
         capture_lock = threading.Lock()
 
-        def old_callback(msg, info):
+        def old_callback(msg, info, binding):
             with capture_lock:
                 retained = capture.is_set() and msg.linear.x > .01 and not held.is_set()
                 if retained:
@@ -195,18 +202,12 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                     held.set()
             if retained:
                 assert release.wait(12.), 'old callback was never released'
-            accepted = bridge.cmd_vel_callback(msg, info, drive_holder=old)
+            accepted = bridge.cmd_vel_callback(msg, info, drive_holder=binding)
             if retained:
                 trace['retained_callback'].update(accepted=accepted, returned=time.monotonic())
                 handled.set()
 
-        def fresh_callback(msg, info):
-            bridge.cmd_vel_callback(msg, info, drive_holder=fresh)
-
-        bridge.create_subscription(Twist, '/old/cmd_vel', old_callback, 10,
-                                   callback_group=bridge._callbacks)
-        bridge.create_subscription(Twist, '/fresh/cmd_vel', fresh_callback, 10,
-                                   callback_group=bridge._callbacks)
+        bridge._subscribe_test_drive(old, old_callback)
         old_command, late_command, new_command = Twist(), Twist(), Twist()
         old_command.linear.x = .12
         late_command.linear.x = .18
@@ -246,18 +247,25 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                 capture.set()
                 assert held.wait(2.)
                 before = len(wire())
-                receipt = handoff.close(old)
+                assert handoff.close(object(), old, owner) is None
+                assert handoff.close(
+                    authority, old, NavigationOwner(owner.parent, owner.child)) is None
+                receipt = handoff.close(authority, old, owner)
                 assert receipt is not None
                 assert wait_until(lambda: any(velocity(line) == (0., 0.) for _, line in wire()[before:]))
                 zero = next(i for i, (_, line) in enumerate(wire()) if
                             i >= before and velocity(line) == (0., 0.))
                 trace['zero_wire_index'] = zero
-                assert handoff.admit(None) is None
-                assert handoff.admit(object()) is None
-                assert handoff.begin() is None
+                assert handoff.admit(authority, None, manual, 'fresh') is None
+                assert handoff.admit(authority, object(), manual, 'fresh') is None
+                assert handoff.admit(authority, receipt, manual, 'old') is None
+                assert handoff.admit(
+                    authority, receipt, NavigationOwner(owner.parent, uuid4()), 'fresh') is None
+                assert handoff.begin(authority, manual, 'fresh') is None
                 bridge._epoch.require_lidar_seed()
-                fresh = handoff.admit(receipt)
+                fresh = handoff.admit(authority, receipt, manual, 'fresh')
                 assert fresh is not None and fresh is not old
+                bridge._subscribe_test_drive(fresh)
                 trace['fresh_admitted_at'] = time.monotonic()
                 assert not bridge._manual_drive_allowed()
                 # A producer frame prepared under the old holder is emitted
@@ -265,8 +273,8 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                 switch(manual=new_command)
                 assert wait_until(lambda: (1, new_drive) in wire()[zero:], timeout=4.)
                 assert bridge._manual_drive_allowed()
-                assert handoff.close(old) is None
-                assert handoff.admit(receipt) is None
+                assert handoff.close(authority, old, owner) is None
+                assert handoff.admit(authority, receipt, manual, 'replay') is None
                 delayed_producer = switch(manual=new_command, producer=late_command)
                 # This value was never sent before the handoff: old samples
                 # already in DDS queues cannot satisfy the first two checks.
@@ -319,14 +327,15 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
 
 @pytest.mark.parametrize('close_first', [True, False])
 def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
-    fake, bridge, _client, _executor = isolated_handoff
+    fake, bridge, _client, _executor, authority = isolated_handoff
     handoff = bridge._drive_generations
-    old = handoff.begin()
+    owner = NavigationOwner(None, uuid4())
+    old = handoff.begin(authority, owner, 'old')
     assert old is not None
     session = bridge._session_generation
     receipt = None
     if close_first:
-        receipt = handoff.close(old)
+        receipt = handoff.close(authority, old, owner)
         assert receipt is not None
         assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in fake.received)
     command = Twist()
@@ -353,12 +362,13 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
             assert wait_until(lambda: fake.connections == 2 and bridge._link_connected
                               and bridge._session_generation != session and bridge._flags_at > 0)
             assert wait_until(fresh_manual_eligible, timeout=3.)
-            assert handoff.admit(receipt) is None
-            assert handoff.begin() is None
+            manual = ManualOwner('physical')
+            assert handoff.admit(authority, receipt, manual, 'fresh') is None
+            assert handoff.begin(authority, manual, 'fresh') is None
         finally:
             release.set()
         accepted = callback.result(timeout=2.)
-    assert handoff.close(old) is None
+    assert handoff.close(authority, old, owner) is None
     assert bridge.cmd_vel_callback(command) is False
     # Untagged safety zero still has the ordinary writer on the new
     # connection, even though motion admission cannot be reopened.
@@ -377,9 +387,10 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
 
 
 def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
-    fake, bridge, _client, _executor = isolated_handoff
+    fake, bridge, _client, _executor, authority = isolated_handoff
     fence = bridge._drive_generations
-    owner = fence.begin()
+    action = NavigationOwner(uuid4(), uuid4())
+    owner = fence.begin(authority, action, 'old')
     assert owner is not None
     safety = Twist()
     safety.angular.z = -0.
@@ -399,7 +410,7 @@ def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
 
     def close():
         close_started.set()
-        return fence.close(owner)
+        return fence.close(authority, owner, action)
 
     monkeypatch.setattr(fence, 'allows_locked', wait_inside_writer)
     first = Twist()
@@ -418,7 +429,7 @@ def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
         assert pending.result(timeout=2.) is True
         receipt = retirement.result(timeout=2.)
     assert receipt is not None
-    new = fence.admit(receipt)
+    new = fence.admit(authority, receipt, ManualOwner('web'), 'fresh')
     assert new is not None
     assert bridge.cmd_vel_callback(first, drive_holder=owner) is False
     assert bridge.cmd_vel_callback(marker, drive_holder=new) is True
@@ -427,3 +438,72 @@ def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
     output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
     (output / 'writer-before-close.json').write_text(json.dumps(drive, indent=2) + '\n')
     assert drive[-3:] == ['DRIVE:0.08:0.0', 'DRIVE:0.0:0.0', 'DRIVE:-0.0:0.0']
+
+
+def test_action_handle_cannot_borrow_manual_evidence(isolated_handoff):
+    fake, bridge, client, _executor, authority = isolated_handoff
+    fence = bridge._drive_generations
+    child = uuid4()
+    admitted = []
+    finish = threading.Event()
+    # Use an accepted direct action handle, not a UUID taken from a status
+    # topic. The test process owns this endpoint and its admission authority.
+    def execute(handle):
+        owner = NavigationOwner(None, UUID(bytes=bytes(handle.goal_id.uuid)))
+        admitted.append((owner, fence.begin(authority, owner, 'accepted')))
+        if finish.wait(15.):
+            handle.succeed()
+        else:
+            handle.abort()
+        return FollowPath.Result()
+
+    client.fixture_action = ActionServer(client, FollowPath, '/fixture_follow_path', execute,
+                                         callback_group=ReentrantCallbackGroup())
+    with ExitStack() as cleanup:
+        cleanup.callback(finish.set)
+        action = ActionClient(client, FollowPath, '/fixture_follow_path')
+        assert action.wait_for_server(timeout_sec=5.)
+        response = action.send_goal_async(
+            FollowPath.Goal(), goal_uuid=GoalUUID(uuid=list(child.bytes)))
+        assert wait_until(response.done)
+        assert response.result().accepted
+        assert wait_until(lambda: admitted)
+        owner, binding = admitted[0]
+        assert binding is not None and owner.child == child
+
+        cmd = Twist()
+        cmd.linear.x = .08
+        assert bridge.cmd_vel_callback(cmd, drive_holder=binding) is True
+        assert wait_until(lambda: (1, 'DRIVE:0.08:0.0') in fake.received)
+
+        bridge._epoch.require_lidar_seed()
+        joy = client.create_publisher(Bool, '/patrolbot/manual_active', 10)
+        web = client.create_publisher(Bool, '/patrolbot/web_teleop_active', 10)
+
+        def report(pub, field):
+            before = getattr(bridge, field)
+            assert wait_until(lambda: pub.get_subscription_count() > 0)
+            pub.publish(Bool(data=True))
+            assert wait_until(lambda: getattr(bridge, field) > before)
+
+        report(joy, '_manual_active_at')
+        with bridge._epoch.lock:
+            assert bridge._manual_drive_allowed()
+            assert not bridge._epoch.commands_allowed
+        assert bridge.cmd_vel_callback(cmd, drive_holder=binding) is False
+        assert fence.close(authority, binding, NavigationOwner(None, child)) is None
+        receipt = fence.close(authority, binding, owner)
+        assert receipt is not None
+        assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in fake.received)
+
+        report(web, '_web_teleop_active_at')
+        fresh = fence.admit(authority, receipt, ManualOwner('web'), 'dashboard')
+        assert fresh is not None
+        cmd.angular.z = -.1
+        assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False
+        report(joy, '_manual_active_at')
+        assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False
+        assert bridge.cmd_vel_callback(Twist()) is True
+        report(web, '_web_teleop_active_at')
+        assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is True
+        assert wait_until(lambda: (1, 'DRIVE:0.08:-0.1') in fake.received)

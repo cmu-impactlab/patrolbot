@@ -491,7 +491,7 @@ def seed_harness(bridge, client_node, *, retry=False):
 
 @contextmanager
 def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout=0.3,
-                  test_drive_generations=False):
+                  test_drive_authority=None):
     with NativeFixture(rclpy) as lifetime:
         fake = FakeSbc(advertise_undock=advertise_undock, source_timing=source_timing)
         lifetime.cleanups.append(fake.close)
@@ -506,7 +506,7 @@ def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout
                 Parameter('reconnect_delay', value=0.05),
                 Parameter('control_timeout', value=0.4),
             ],
-            test_drive_generations=test_drive_generations,
+            test_drive_authority=test_drive_authority,
         ))
         client_node = lifetime.node(Node('fake_sbc_integration_client'))
         client_node.fake_amcl = amcl
@@ -515,7 +515,7 @@ def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout
         assert wait_until(lambda: bridge._link_connected)
         assert wait_until(lambda: bridge._pose_received)
         assert wait_until(lambda: bridge._charge_state_at > 0 and bridge._flags_at > 0)
-        seed_harness(bridge, client_node, retry=test_drive_generations)
+        seed_harness(bridge, client_node, retry=test_drive_authority is not None)
         yield fake, bridge, client_node, executor
 
 

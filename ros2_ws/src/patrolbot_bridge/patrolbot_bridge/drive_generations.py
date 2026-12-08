@@ -1,6 +1,46 @@
 """In-process generation binding for isolated bridge writer experiments."""
 
 import socket
+import time
+from dataclasses import dataclass
+from uuid import UUID
+
+
+@dataclass(frozen=True, eq=False)
+class NavigationOwner:
+    """An accepted child and its parent, captured by a trusted admission caller."""
+
+    parent: UUID | None
+    child: UUID
+
+    def __post_init__(self):
+        if (not isinstance(self.child, UUID) or not self.child.int
+                or (self.parent is not None and
+                    (not isinstance(self.parent, UUID) or not self.parent.int
+                     or self.parent == self.child))):
+            raise ValueError('invalid navigation owner')
+
+
+@dataclass(frozen=True, eq=False)
+class ManualOwner:
+    """Physical and dashboard admission must supply their own evidence."""
+
+    source: str
+
+    def __post_init__(self):
+        if self.source not in ('physical', 'web'):
+            raise ValueError('invalid manual source')
+
+
+@dataclass(frozen=True, eq=False)
+class PipelineBinding:
+    """The isolated final subscription captures this immutable binding."""
+
+    namespace: str
+    owner: NavigationOwner | ManualOwner
+    origin: object
+    localization: object
+    admitted_at: float
 
 
 class DriveGenerations:
@@ -11,39 +51,64 @@ class DriveGenerations:
     entire instance; new transport-time admission is deliberately undefined.
     """
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, authority):
         self._bridge = bridge
+        self._authority = authority
         self._active = None
         self._receipt = None
         self._socket = None
         self._session = None
         self._delivery_unknown = False
+        self._used_namespaces = set()
+        self._used_goals = set()
 
-    def begin(self):
+    def begin(self, authority, owner, namespace):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
-            if (self._delivery_unknown or self._socket is not None or bridge.sock is None
+            if (authority is not self._authority or self._delivery_unknown
+                    or self._socket is not None or bridge.sock is None
                     or not bridge._link_connected or bridge._undock_active):
+                return None
+            binding = self._bind_locked(owner, namespace)
+            if binding is None:
                 return None
             self._socket = bridge.sock
             self._session = bridge._session_generation
-            self._active = object()
-            return self._active
+            return binding
 
-    def admit(self, receipt):
+    def admit(self, authority, receipt, owner, namespace):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
-            if (receipt is None or receipt is not self._receipt
+            if (authority is not self._authority or receipt is None or receipt is not self._receipt
                     or not self._matches_connection_locked() or bridge._undock_active):
                 return None
-            self._receipt = None
-            self._active = object()
-            return self._active
+            binding = self._bind_locked(owner, namespace)
+            if binding is not None:
+                self._receipt = None
+            return binding
 
-    def close(self, holder):
+    def _bind_locked(self, owner, namespace):
+        if (not isinstance(namespace, str) or not namespace.isascii()
+                or not namespace.isidentifier() or namespace in self._used_namespaces):
+            return None
+        if isinstance(owner, NavigationOwner):
+            goals = {owner.parent, owner.child} - {None}
+            if goals & self._used_goals:
+                return None
+            self._used_goals.update(goals)
+        elif not isinstance(owner, ManualOwner):
+            return None
+        self._used_namespaces.add(namespace)
+        epoch = self._bridge._epoch
+        self._active = PipelineBinding(
+            namespace, owner, epoch.guard.epoch, epoch.recovery.token, time.monotonic())
+        return self._active
+
+    def close(self, authority, holder, owner):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
-            if holder is None or holder is not self._active:
+            if (authority is not self._authority or holder is None
+                    or holder is not self._active or owner is not holder.owner):
                 return None
             self._active = None
             if not self._matches_connection_locked() or bridge._undock_active:
@@ -61,6 +126,20 @@ class DriveGenerations:
         return (holder is not None and holder is self._active
                 and self._matches_connection_locked())
 
+    def permits_motion_locked(self, holder):
+        # Navigation never borrows manual authorization from an unrelated
+        # deadman. Manual is checked even if localization is already ready.
+        bridge = self._bridge
+        if (holder.origin != bridge._epoch.guard.epoch or bridge._undock_active
+                or bridge._undock_turn.busy):
+            return False
+        if isinstance(holder.owner, NavigationOwner):
+            return (holder.localization == bridge._epoch.recovery.token
+                    and bridge._epoch.commands_allowed and bridge._lidar_ready())
+        evidence = (bridge._manual_active_at if holder.owner.source == 'physical'
+                    else bridge._web_teleop_active_at)
+        return evidence > holder.admitted_at and bridge._manual_drive_allowed(evidence)
+
     def write_failed_locked(self, failed_socket):
         """Retire delivery-unknown work without reusing a partial TCP line."""
         self._active = None
@@ -74,5 +153,5 @@ class DriveGenerations:
 
     def _matches_connection_locked(self):
         bridge = self._bridge
-        return (self._socket is not None and bridge.sock is self._socket
+        return (bridge._link_connected and self._socket is not None and bridge.sock is self._socket
                 and bridge._session_generation == self._session)

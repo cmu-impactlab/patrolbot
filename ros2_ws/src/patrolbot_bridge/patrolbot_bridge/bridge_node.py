@@ -105,7 +105,7 @@ def get_quaternion_from_euler(yaw):
 
 
 class PatrolBotBridge(Node):
-    def __init__(self, parameter_overrides=None, *, test_drive_generations=False):
+    def __init__(self, parameter_overrides=None, *, test_drive_authority=None):
         super().__init__('patrolbot_bridge', parameter_overrides=parameter_overrides)
 
         # Candidate near-field topic for a controlled sensor study. It is
@@ -207,13 +207,13 @@ class PatrolBotBridge(Node):
         self.server_ip = str(self.get_parameter('server_ip').value)
         self.server_port = int(self.get_parameter('server_port').value)
         self._drive_generations = None
-        if test_drive_generations:
+        if test_drive_authority is not None:
             if (os.environ.get('PATROLBOT_ISOLATED_TEST') != '1'
                     or set(os.listdir('/sys/class/net')) != {'lo'}
                     or self.server_ip != '127.0.0.1'
                     or not 0 < self.server_port <= 65535 or self.server_port == 7272):
                 raise ValueError('drive generation fixture requires isolated loopback and a test port')
-            self._drive_generations = DriveGenerations(self)
+            self._drive_generations = DriveGenerations(self, test_drive_authority)
         self.CONNECT_TIMEOUT = float(self.get_parameter('connect_timeout').value)
         self.RECONNECT_DELAY = float(self.get_parameter('reconnect_delay').value)
 
@@ -2344,7 +2344,7 @@ class PatrolBotBridge(Node):
         if bool(getattr(msg, 'data', False)):
             self._web_teleop_active_at = time.monotonic()
 
-    def _manual_drive_allowed(self):
+    def _manual_drive_allowed(self, evidence_at=None):
         # Scoped bypass: fresh deadman evidence AND no in-flight/unknown
         # owner (callers hold the epoch lock, like _lidar_ready). Localization
         # recovery stage, Nav2 readiness, AMCL pose freshness and map state do
@@ -2370,7 +2370,8 @@ class PatrolBotBridge(Node):
         # Either human channel's fresh evidence counts; a channel that stops
         # reporting simply ages out. F710-over-dashboard ordering is enforced
         # by the mux priorities, not by this predicate.
-        evidence_at = max(self._manual_active_at, self._web_teleop_active_at)
+        if evidence_at is None:
+            evidence_at = max(self._manual_active_at, self._web_teleop_active_at)
         return manual_drive_bypass(
             now - evidence_at,
             undock_hold=epoch.undock_hold,
@@ -2381,6 +2382,19 @@ class PatrolBotBridge(Node):
             mutation_blocked=mutation_blocked,
             tuning_hold=epoch.tuning_hold,
         )
+
+    def _subscribe_test_drive(self, binding, callback=None):
+        if self._drive_generations is None:
+            raise RuntimeError('drive pipeline binding requires the isolated fixture')
+
+        def consume(msg, info):
+            if callback is not None:
+                callback(msg, info, binding)
+            else:
+                self.cmd_vel_callback(msg, info, drive_holder=binding)
+
+        return self.create_subscription(
+            Twist, f'/{binding.namespace}/cmd_vel', consume, 10, callback_group=self._callbacks)
 
     def cmd_vel_callback(self, msg, info=None, *, drive_holder=None):
         observations = getattr(self, '_tuning_observations', None)
@@ -2402,6 +2416,9 @@ class PatrolBotBridge(Node):
                 # is closed. It cannot renew, grant or retire a holder.
                 if (generations is not None and (nonzero or drive_holder is not None)
                         and not generations.allows_locked(drive_holder)):
+                    return False
+                if (nonzero and generations is not None
+                        and not generations.permits_motion_locked(drive_holder)):
                     return False
                 undock_drive = False
                 if nonzero:

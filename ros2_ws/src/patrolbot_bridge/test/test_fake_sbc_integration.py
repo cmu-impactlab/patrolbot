@@ -459,7 +459,7 @@ class FakeAmcl(Node):
         self.pose.publish(message)
 
 
-def seed_harness(bridge, client_node):
+def seed_harness(bridge, client_node, *, keep_publisher=False):
     assert wait_until(lambda: bridge._epoch.seed_tf_ready)
     publisher = client_node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
     assert wait_until(lambda: publisher.get_subscription_count() >= 2)
@@ -471,11 +471,13 @@ def seed_harness(bridge, client_node):
         message.pose.covariance[index] = 0.1
     publisher.publish(message)
     assert wait_until(lambda: bridge._epoch.commands_allowed)
-    client_node.destroy_publisher(publisher)
+    if not keep_publisher:
+        client_node.destroy_publisher(publisher)
 
 
 @contextmanager
-def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout=0.3):
+def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout=0.3,
+                  keep_seed_publisher=False):
     with NativeFixture(rclpy) as lifetime:
         fake = FakeSbc(advertise_undock=advertise_undock, source_timing=source_timing)
         lifetime.cleanups.append(fake.close)
@@ -498,7 +500,7 @@ def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout
         assert wait_until(lambda: bridge._link_connected)
         assert wait_until(lambda: bridge._pose_received)
         assert wait_until(lambda: bridge._charge_state_at > 0 and bridge._flags_at > 0)
-        seed_harness(bridge, client_node)
+        seed_harness(bridge, client_node, keep_publisher=keep_seed_publisher)
         yield fake, bridge, client_node, executor
 
 

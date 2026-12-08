@@ -49,12 +49,13 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
     output = Path(os.environ['SPEED_WIRE_EVIDENCE'])
     rpp = load_rpp_results()
     stages = {key: [] for key in ('cmd_vel_nav', 'cmd_vel_smoothed', 'input/navi', 'cmd_vel_out', 'cmd_vel')}
-    trace = {'passed': False, 'rpp': rpp, 'stages': stages, 'phases': [],
+    trace = {'passed': False, 'rpp': rpp, 'stages': stages, 'phases': [], 'bridge_ingress': [],
              'source_head': (output / 'source-head.txt').read_text().strip()}
     monkeypatch.setenv('PATROLBOT_STATE_DIR', str(tmp_path))
     monkeypatch.setattr(harness, 'FakeSbc', WirePeer)
 
-    with harness.build_harness(receive_timeout=3.0) as (fake, bridge, client, _executor):
+    with harness.build_harness(receive_timeout=3.0, keep_seed_publisher=True) as (
+            fake, bridge, client, _executor):
         inputs = {
             'nav': client.create_publisher(Twist, '/trial/input/nav_controller', 10),
             'backup': client.create_publisher(Twist, '/trial/input/nav_behavior', 10),
@@ -70,6 +71,20 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
         broadcaster.sendTransform(tf)
 
         def forward(msg, info):
+            seen = time.monotonic()
+            source = info['source_timestamp'] if isinstance(info, dict) else info.source_timestamp
+            if msg.linear.x != 0. or msg.angular.z != 0.:
+                with bridge._epoch.lock:
+                    trace['bridge_ingress'].append({
+                        'at': seen,
+                        'source_timestamp_ns': source,
+                        'pair': [msg.linear.x, msg.angular.z],
+                        'navigation_allowed': bridge._epoch.commands_allowed,
+                        'epoch_stage': bridge._epoch.status_stage,
+                        'odom_receipt_age_s': seen - bridge._pose_at,
+                        'lidar_ready': bridge._lidar_ready(),
+                        'connection': bridge._session_generation,
+                    })
             bridge.cmd_vel_callback(msg, info)
 
         bridge.create_subscription(Twist, '/trial/cmd_vel', forward, 10)

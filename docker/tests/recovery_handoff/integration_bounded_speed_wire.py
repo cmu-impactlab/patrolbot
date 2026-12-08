@@ -208,10 +208,14 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                 settle(low, lowered)
                 low_nav = next(row for row in stages['cmd_vel_nav']
                                if row[0] >= lowered and tuple(row[2:]) == low)
-                tail = [row for row in stages['cmd_vel']
-                        if row[1] > low_nav[1] and row[0] >= lowered and row[2] > low[0] + .001]
+                # Correlate the final smoother's sample at the actual bridge
+                # subscription. The trace-only best-effort reader may miss
+                # a short-lived intermediate value that reaches the peer.
+                tail = [row for row in trace['bridge_ingress']
+                        if row['source_timestamp_ns'] > low_nav[1]
+                        and row['at'] >= lowered and row['pair'][0] > low[0] + .001]
                 assert tail, 'expected final smoother deceleration after the lower RPP request'
-                tail_pairs = {tuple(row[2:]) for row in tail}
+                tail_pairs = {tuple(row['pair']) for row in tail}
                 wire_tail = [x for x, z in received(low_nav[0]) if (x, z) in tail_pairs]
                 assert wire_tail, 'lower request incorrectly treated as an immediate wire cap'
                 assert_bounds(received(lowered), (.26, .70))

@@ -141,13 +141,16 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                 # Collision Monitor eventually stops emitting repeated idle
                 # zeros. Establish actual motion before measuring its stops.
                 first = tuple(rpp[0]['pair'])
-                settle(first, request(first))
+                primed = request(first)
+                settle(first, primed)
+                assert harness.wait_until(lambda: completed(first, primed), timeout=6.), (
+                    'ROS observers did not see the first command', {key: len(rows) for key, rows in stages.items()})
                 for index, record in enumerate(rpp):
                     pair = tuple(record['pair'])
                     settle((0., 0.), request())
                     start = request(pair)
                     settle(pair, start)
-                    assert completed(pair, start), (index, pair)
+                        assert harness.wait_until(lambda: completed(pair, start), timeout=4.), (index, pair)
                     assert_bounds(received(start), record['caps'])
                     trace['phases'].append({'case': 'rpp', 'index': index, 'at': start,
                                             'steady_wire_receipts': peers_at(pair, start)})
@@ -162,7 +165,8 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                 tail = [row for row in stages['cmd_vel']
                         if row[1] > low_nav[1] and row[0] >= lowered and row[2] > low[0] + .001]
                 assert tail, 'expected final smoother deceleration after the lower RPP request'
-                wire_tail = [x for x, _ in received(low_nav[0]) if x > low[0] + .001]
+                tail_pairs = {tuple(row[2:]) for row in tail}
+                wire_tail = [x for x, z in received(low_nav[0]) if (x, z) in tail_pairs]
                 assert wire_tail, 'lower request incorrectly treated as an immediate wire cap'
                 assert_bounds(received(lowered), (.26, .70))
                 trace['phases'].append({'case': 'downshift', 'at': lowered, 'lowered_mux_sample': low_nav,

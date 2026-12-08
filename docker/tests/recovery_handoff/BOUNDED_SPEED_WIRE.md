@@ -17,7 +17,8 @@ its own synthetic sensors so the fake SBC's ordinary telemetry cannot
 overwrite a test obstacle. It runs the real bridge's command handler and
 records peer receive times as well as all five ROS topic streams.
 
-Each replay starts only after repeated zero at the peer. The exact
+Each nonzero replay starts only after repeated zero at the peer. The
+explicit zero case stops the previous running stream. The exact
 projected pair reaches all five ROS stages and the TCP peer at steady
 state within the commissioned envelope. The active high-to-low test
 shows that a lower upstream request does not immediately lower wire

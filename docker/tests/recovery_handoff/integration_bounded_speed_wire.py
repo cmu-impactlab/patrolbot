@@ -10,6 +10,7 @@ import time
 
 from integration_generation_handoff import CollisionHarness, start_graph, velocity
 from geometry_msgs.msg import TransformStamped, Twist
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
 import test_fake_sbc_integration as harness
@@ -72,12 +73,15 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
             bridge.cmd_vel_callback(msg, info)
 
         bridge.create_subscription(Twist, '/trial/cmd_vel', forward, 10)
+        observation_groups = []
         for key, samples in stages.items():
             def receive(msg, info, samples=samples):
                 source = info['source_timestamp'] if isinstance(info, dict) else info.source_timestamp
                 samples.append([time.monotonic(), source, msg.linear.x, msg.angular.z])
 
-            client.create_subscription(Twist, '/trial/' + key, receive, 100)
+            group = MutuallyExclusiveCallbackGroup()
+            observation_groups.append(group)
+            client.create_subscription(Twist, '/trial/' + key, receive, 10, callback_group=group)
         active_lock = threading.Lock()
         active = ('nav', 0., 0., '')
 
@@ -147,11 +151,17 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                     'ROS observers did not see the first command', {key: len(rows) for key, rows in stages.items()})
                 for index, record in enumerate(rpp):
                     pair = tuple(record['pair'])
-                    settle((0., 0.), request())
+                    if pair != (0., 0.):
+                        settle((0., 0.), request())
                     start = request(pair)
                     settle(pair, start)
                     assert harness.wait_until(lambda: completed(pair, start), timeout=8.), (index, pair)
-                    assert_bounds(received(start), record['caps'])
+                    wire = received(start)
+                    if pair == (0., 0.):
+                        # A zero request stops a running stream. Confirm it at
+                        # every stage before the monitor suppresses idle zeros.
+                        wire = wire[wire.index(pair):]
+                    assert_bounds(wire, record['caps'])
                     trace['phases'].append({'case': 'rpp', 'index': index, 'at': start,
                                             'steady_wire_receipts': peers_at(pair, start)})
 

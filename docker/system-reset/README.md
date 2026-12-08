@@ -81,7 +81,8 @@ operations are attempted even if an earlier one fails.
 
 The supervisor reads no ROS topics and waits for no dock, new-origin,
 localization or health postcondition. `succeeded` means the fixed restart
-commands returned successfully, not that the robot is ready to navigate.
+commands returned successfully, including the passive SBC listener check below;
+it does not mean the robot is ready to navigate.
 Errors are recorded honestly as `uncertain`, retaining their request UUID.
 A later reset requires a new explicit confirmation. No velocity, goal, pose,
 motor-enable, charge-release or undock request is issued. Existing robot startup
@@ -178,7 +179,26 @@ no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty,command="/home/r
 
 The wrapper permits exactly `status` and `restart`; it rejects any other remote
 command. `status` uses `LoadState=loaded` output compatible with the SBC's older
-systemd (`--value` is unsupported there). Keep private keys mode 0600 and do not
+systemd (`--value` is unsupported there). `restart` bounds the service restart
+and passive listener inspection together to 40 seconds (including stuck child
+processes) using GNU `timeout` (`gnutimeout` where installed under that name).
+The supervisor SSH timeout is 50 seconds, allowing the configured
+5-second connection setup plus overhead. Before returning success, the service
+must be active with the same nonzero `MainPID` before and after `ss -4 -lntp`
+inspection. Its PID must own every observed IPv4 `:7272` listener, with at least
+one bound to `10.0.0.1`, `0.0.0.0` or `*`. Missing/hidden or conflicting ownership
+cannot pass; a missing/replaced service PID fails immediately. No TCP connection,
+sudo, pose or odometry check is used. Inspection uses header-compatible `ss`
+output, not `-H`, and systemd 229 property output, not `--value`.
+
+A timeout, failed restart or failed inspection returns nonzero. The supervisor
+records `uncertain` and still attempts the Pi core and web bridge restarts; this
+is best-effort software recovery, not the stop-and-rollback cutover procedure.
+The offline tests use command stubs and a local isolated passive socket. Actual
+Xenial systemd 229/iproute2 output, ownership visibility as `ros`, and deployed
+service behavior still require separately authorized commissioning.
+
+Keep private keys mode 0600 and do not
 include them in source, PRs, or logs. Provisioning and live reset commissioning
 are separate steps; checking `status` does not restart the robot.
 

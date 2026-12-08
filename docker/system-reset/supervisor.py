@@ -50,7 +50,7 @@ class ProductionAdapter:
         # Target and remote command are fixed deployment capabilities. SSH keys
         # must be provisioned by the operator; this service never creates them.
         self.run(['/usr/bin/ssh', '-F', str(SSH_CONFIG), 'patrolbot-reset-sbc', 'restart'],
-                 timeout=25)
+                 timeout=50)
 
     def capability(self):
         # Availability describes installed management access, not robot health.

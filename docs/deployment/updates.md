@@ -162,8 +162,11 @@ initialization finish. For a coordinated cutover, keep Pi core stopped until
 bounded passive inspection on the SBC confirms its IPv4 `:7272` listener on
 `10.0.0.1` or a wildcard bind. Do not use a TCP connecting probe: the server is
 single-client. If the deadline expires, stop and use the prepared rollback.
-The fixed reset helper still reports systemd restart completion only; it does
-not gate Pi restart on `:7272`, and is outside this unit-startup fix.
+The [fixed reset helper](../../docker/system-reset/README.md) separately waits
+up to 40 seconds for restart plus a passive IPv4 `:7272` inspection owned by the
+active service with a stable MainPID. Its supervisor allows 50 seconds for SSH.
+Unlike this coordinated cutover procedure, emergency reset remains best-effort:
+a failed SBC check records `uncertain` and still attempts the Pi restarts.
 
 Expect `PatrolBot text server listening on port 7272`, an `Undock profile loaded … commissioned=`
 line, and `Pi connected` within ~3 s as the bridge reconnects on its own. Then confirm the Pi sees

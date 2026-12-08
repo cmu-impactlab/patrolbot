@@ -51,3 +51,30 @@ response prevents the budget guard from reporting expiry; it does not prove
 output stopped. A real integration must also handle loss of the output owner,
 verify the actual publication authority and odometry origin, and establish
 zero DRIVE through the matched bridge/SBC.
+
+Retirement now uses a private pre-inherited `AF_UNIX/SOCK_SEQPACKET`
+`socketpair`, replacing the unauthenticated SetBool fixture service. The fixture
+passes only the navigator endpoint through `Popen(pass_fds=...)` and identifies
+it with `PATROLBOT_RETIRE_FD`; there is no bound path, listening socket or ROS
+retirement endpoint. Each enabled guard retains its own close-on-exec duplicate.
+The guard reads the actual `patrolbot_navigation_goal_id` blackboard entry at
+expiry and sends a 33-byte packet: ASCII `R`, 16 raw UUID bytes, 16 random request
+token bytes. Only a 33-byte `A` reply echoing both UUID and token confirms that
+parent. The latched guard also requires a fresh acknowledgment for a replacement
+parent before returning its failure, without ticking another motion child.
+Missing, malformed, wrong-parent, stale-token, late-old-parent and disconnected
+replies never confirm a pending request; acknowledgment waiting does not reset
+the original recovery deadline. The socket self-check covers these failures;
+the real-guard retirement modes inject wrong replies and a previous parent's
+reply before the matching acknowledgment and check both result timestamps.
+
+The peer still closes the existing synthetic fence under its lock before
+acknowledging. This is the caller adapter boundary for a fake SBC writer: give
+its trusted output-owner process the other socketpair endpoint, decode the
+parent UUID, atomically retire that parent's admission and output in the writer,
+and echo `A + UUID + token` only after that operation succeeds. Never acknowledge
+on receipt alone. Keep all later writes for that parent denied. No fake SBC
+writer is duplicated here; the existing synthetic owner remains globally
+latched until teardown, so this probe does not establish production parent
+ownership or actual zero DRIVE. Possession of the endpoint trusts the owner;
+UUID/token correlation does not verify the owner's physical effect.

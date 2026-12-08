@@ -27,6 +27,8 @@ mkdir -- "$evidence/build"
     "$image" bash -ec '
         g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror /source/test_recovery_budget.cpp -o /build/test-policy
         /build/test-policy
+        g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror /source/test_private_retirement.cpp -o /build/test-private-retirement
+        /build/test-private-retirement
         cmake -S /source -B /build -DCMAKE_BUILD_TYPE=Release
         cmake --build /build -j2
         sha256sum /build/libpatrolbot_offline_recovery_budget.so

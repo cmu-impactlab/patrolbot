@@ -1,4 +1,7 @@
 #include "recovery_budget.hpp"
+#include "private_retirement.hpp"
+
+#include <climits>
 
 #include <algorithm>
 #include <cstdlib>
@@ -10,7 +13,6 @@
 #include "behaviortree_cpp/decorator_node.h"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav2_behavior_tree/plugins/action/follow_path_action.hpp"
-#include "std_srvs/srv/set_bool.hpp"
 
 namespace patrolbot::offline
 {
@@ -37,11 +39,13 @@ public:
     config.blackboard->set(budget_key, budget_);
     const auto fence = getInput<bool>("fence_motion");
     if (fence && fence.value()) {
-      const auto node = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
-      fence_group_ = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
-      fence_executor_.add_callback_group(fence_group_, node->get_node_base_interface());
-      fence_ = node->create_client<std_srvs::srv::SetBool>(
-        "/patrolbot_test/retire_motion", rmw_qos_profile_services_default, fence_group_);
+      const char * value = std::getenv("PATROLBOT_RETIRE_FD");
+      char * end = nullptr;
+      const long fd = value ? std::strtol(value, &end, 10) : -1;
+      if (!value || end == value || *end != '\0' || fd < 0 || fd > INT_MAX) {
+        throw std::runtime_error("Missing private retirement capability");
+      }
+      fence_ = std::make_unique<PrivateRetirement>(static_cast<int>(fd));
     }
   }
 
@@ -65,7 +69,7 @@ public:
     const bool expired = budget_->expired(RecoveryBudget::Clock::now());
     retirement_started_ = retirement_started_ || (fence_ && expired);
     if (retirement_started_ || expired) {
-      if (fence_ && !confirm_fence()) {
+      if (fence_ && !fence_->confirm(navigation)) {
         // Never dispatch another child or return a stop result while the
         // output authority has not confirmed retirement.
         setStatus(BT::NodeStatus::RUNNING);
@@ -87,29 +91,9 @@ public:
   }
 
 private:
-  bool confirm_fence()
-  {
-    fence_executor_.spin_some();
-    if (!fence_confirmed_ && !fence_request_pending_ && fence_->service_is_ready()) {
-      auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
-      request->data = true;
-      fence_request_pending_ = true;
-      fence_->async_send_request(request, [this](FenceClient::SharedFuture response) {
-        fence_confirmed_ = response.get()->success;
-        fence_request_pending_ = false;
-      });
-    }
-    return fence_confirmed_;
-  }
-
-  using FenceClient = rclcpp::Client<std_srvs::srv::SetBool>;
   std::shared_ptr<RecoveryBudget> budget_;
   bool retirement_started_{false};
-  bool fence_request_pending_{false};
-  bool fence_confirmed_{false};
-  rclcpp::CallbackGroup::SharedPtr fence_group_;
-  FenceClient::SharedPtr fence_;
-  rclcpp::executors::SingleThreadedExecutor fence_executor_;
+  std::unique_ptr<PrivateRetirement> fence_;
 };
 
 class ObservedFollowPath : public nav2_behavior_tree::FollowPathAction

@@ -46,6 +46,11 @@ def validate_retirement(capture):
     assert capture['elapsed_s'] <= 120., 'original case budget exceeded'
     assert capture['navigator_exit_code'] == 0, 'navigator shutdown failed'
     assert capture['status'] == 6 and capture['result_error_code'] == 910, 'budget abort missing'
+    assert capture['retirement_parents'] == [capture['goal_id'], capture['second_goal_id']], (
+        'retirement did not match the actual navigator parents')
+    assert len(capture['retirement_ack_at']) == 2, 'missing matching private acknowledgments'
+    assert capture['retirement_ack_at'][0] <= capture['result_at'], 'invalid reply released first parent'
+    assert capture['retirement_ack_at'][1] <= capture['second_result_at'], 'old reply released next parent'
     boundary = capture['output_fence']
     assert boundary['closed_at'] <= capture['fence_response_at'] <= capture['result_at'], (
         'navigator aborted before the output fence acknowledgment')

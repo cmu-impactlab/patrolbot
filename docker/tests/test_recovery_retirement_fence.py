@@ -42,13 +42,17 @@ def test_late_acceptance_requires_budget_order_and_complete_child_retirement():
     capture = dict(mode='budget-late-ack', elapsed_s=62.5, navigator_exit_code=0,
         status=6, result_error_code=910, second_status=6, second_error_code=910,
         case_started_at=100., result_at=161.19, fence_response_at=161.17, output_fence=fence,
-        goal_id='first', second_goal_id='next', accepted_before_second_goal=4,
+        goal_id='first', second_goal_id='next', retirement_parents=['first', 'next'],
+        retirement_ack_at=[161.17, 162.], second_result_at=162.1, accepted_before_second_goal=4,
         accepted_after_second_goal=4, requests_before_second_goal=4, requests_after_second_goal=4,
         direct_follow_refused=True, requests_after_direct=5,
         late_request_before_fence=True, unsafe_child_id='d',
         motion_events=events, motion_events_before_shutdown=events)
     validate_retirement(capture)
     for replacement in [
+        dict(retirement_parents=['old', 'next']),
+        dict(retirement_ack_at=[161.20, 162.]),
+        dict(retirement_ack_at=[161.17, 162.2]),
         dict(output_fence=dict(fence, closed_at=101.)),
         dict(output_fence=dict(fence, closed_at=166.1), fence_response_at=166.2, result_at=166.3),
         dict(requests_after_second_goal=5),

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -33,7 +34,6 @@ from rclpy.action import ActionClient, ActionServer
 from rclpy.action.server import CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
-from std_srvs.srv import SetBool
 from tf2_ros import StaticTransformBroadcaster
 from recovery_tree_capture import validate
 from recovery_budget.budget_capture import validate_budget
@@ -96,6 +96,7 @@ binary = Path(get_package_prefix('nav2_bt_navigator')) / 'lib/nav2_bt_navigator/
 assert str(binary).startswith('/opt/patrolbot_nav2/install/'), 'patched production navigator overlay unavailable'
 capture.update(navigator_binary=str(binary), navigator_binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
 process = executor = node = None
+retire_local = retire_remote = None
 if retirement_probe:
     capture['acceptance_mode'] = 'offline-recovery-retirement-injected-actions'
     capture['case_started_at'] = started
@@ -239,18 +240,33 @@ try:
 
         services.append(node.create_service(IsPathValid, 'is_path_valid', path_valid, callback_group=group))
     if retirement_probe:
-        def retire_motion(request, response):
-            if request.data:
+        retire_local, retire_remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        capture['retirement_parents'] = []
+        capture['retirement_ack_at'] = []
+        def retire_motion():
+            previous_reply = None
+            while True:
+                request = retire_local.recv(34)
+                if not request:
+                    return
+                assert len(request) == 33 and request[:1] == b'R' and any(request[1:17])
                 fence.retire()
-                # Delay acknowledgment after applying the fence. The budget
-                # guard must keep waiting through the service round trip.
+                capture['retirement_parents'].append(request[1:17].hex())
+                # Challenge the real guard with a wrong parent and a wrong token.
+                wrong_parent = bytearray(b'A' + request[1:]); wrong_parent[1] ^= 1
+                wrong_token = bytearray(b'A' + request[1:]); wrong_token[17] ^= 1
+                retire_local.send(wrong_parent)
+                retire_local.send(wrong_token)
+                if previous_reply is not None:
+                    retire_local.send(previous_reply)
                 time.sleep(.15)
-                capture['fence_response_at'] = time.monotonic()
-                response.success = True
-            return response
+                acknowledged = time.monotonic()
+                capture.setdefault('fence_response_at', acknowledged)
+                capture['retirement_ack_at'].append(acknowledged)
+                previous_reply = b'A' + request[1:]
+                retire_local.send(previous_reply)
 
-        services.append(node.create_service(SetBool, '/patrolbot_test/retire_motion',
-            retire_motion, callback_group=group))
+        threading.Thread(target=retire_motion, daemon=True).start()
     executor = MultiThreadedExecutor(num_threads=4); executor.add_node(node)
     thread = threading.Thread(target=executor.spin, daemon=True); thread.start()
     command = [str(binary),'--ros-args',
@@ -260,7 +276,13 @@ try:
     if budget_probe:
         command += ['-p', 'plugin_lib_names:=[patrolbot_offline_recovery_budget]',
             '-p', 'error_code_names:=[recovery_budget_error_code]']
-    process = subprocess.Popen(command)
+    environment = os.environ.copy()
+    if retirement_probe:
+        environment['PATROLBOT_RETIRE_FD'] = str(retire_remote.fileno())
+    process = subprocess.Popen(command, env=environment,
+        pass_fds=(retire_remote.fileno(),) if retirement_probe else ())
+    if retirement_probe:
+        retire_remote.close()
     change = node.create_client(ChangeState, '/bt_navigator/change_state')
     assert change.wait_for_service(timeout_sec=15.), 'navigator lifecycle unavailable'
     for transition in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
@@ -302,6 +324,7 @@ try:
         assert second.accepted, 'replacement did not reach the navigator fence'
         capture['second_goal_id'] = bytes(second.goal_id.uuid).hex()
         second_result = wait(second.get_result_async())
+        capture['second_result_at'] = time.monotonic()
         capture['second_status'] = second_result.status
         capture['second_error_code'] = second_result.result.error_code
         capture['requests_after_second_goal'] = len(motion_requests)
@@ -328,6 +351,8 @@ finally:
         try: process.wait(timeout=5.)
         except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5.)
         capture['navigator_exit_code'] = process.returncode
+    if retire_remote is not None: retire_remote.close()
+    if retire_local is not None: retire_local.close()
     if executor is not None: executor.shutdown(timeout_sec=2.)
     if node is not None: node.destroy_node()
     if rclpy.ok(): rclpy.shutdown()

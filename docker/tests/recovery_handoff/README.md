@@ -8,8 +8,9 @@ bash docker/tests/recovery_handoff/run.sh IMAGE INTERFACE_INSTALL NEW_EVIDENCE_D
 ```
 
 The runner uses network isolation, loopback, an isolated ROS domain and a
-fake SBC on a private ephemeral port. This test branch adds only the
-fixture and runner. It does not change the production command graph.
+fake SBC on a private ephemeral port. A constructor-only option adds the
+test generation check at the ordinary bridge writer. Normal construction,
+production topics and launch do not enable it.
 
 Each generation starts its own real navigation mux, Nav2 smoother,
 Collision Monitor, final mux and teleop smoother. The fixture qualifies
@@ -33,14 +34,23 @@ The tests require:
 - A priority safety zero from the fresh real mux and smoother reaches
   the fake peer while manual input continues. The ordered TCP trace
   checks zero through teardown.
-- A close receipt from an observed closed connection cannot grant or
-  forward work after the bridge has connected to a replacement socket.
+- Neither an otherwise live holder nor a completed close receipt can
+  cross a socket replacement. The queued write is released only after
+  the replacement is live and manual eligibility is freshly present.
+- If a writer wins both locks before retirement, the peer receives that
+  command before the retirement zero. If retirement wins, the stale
+  writer is refused. The holder/socket check is under both real
+  writer locks through `sendall()`.
+- Untagged safety zero still reaches the peer with an active holder
+  or a closed latch. It does not retire or revive an owner.
+- A write with unknown delivery closes admission and shuts down the
+  failed connection. The fixture cannot reuse a partly delivered line
+  or a receipt from that connection.
 
 The registration tokens, close receipt and deliberate producer/callback
 delays belong to the test. A completed TCP write, the fake peer reading
 zero and the robot measuring a stop are separate events. This fixture
-demonstrates overlapping distinct graphs on one continuous socket, plus
-rejection of a receipt after an observed reconnect. It does not establish
-atomic admission during a concurrent socket replacement, authenticate
-production DDS publishers, bind Nav2 goal identities, or authorize real
-motion or release from a production hold.
+demonstrates overlapping distinct graphs and an atomic holder check at
+the TCP writer. It cannot authenticate production DDS publishers, bind
+Nav2 goal identities, or authorize real motion or release from a
+production hold. The private adapter cannot rearm after reconnect.

@@ -15,6 +15,7 @@ git -C "$root" rev-parse HEAD > "$out/source-head.txt"
 printf '%s\n' "$interfaces" > "$out/interface-install.txt"
 sha256sum "$root/docker/tests/recovery_handoff/"{integration_generation_handoff.py,run.sh} \
     "$root/ros2_ws/src/patrolbot_bridge/patrolbot_bridge/bridge_node.py" \
+    "$root/ros2_ws/src/patrolbot_bridge/patrolbot_bridge/drive_generations.py" \
     "$root/ros2_ws/src/patrolbot_bridge/test/test_fake_sbc_integration.py" \
     "$root/ros2_ws/src/patrolbot_navigation/config/nav2_params.yaml" \
     "$root/ros2_ws/src/patrolbot-launch/param/defaults/"{mux,smoother}.yaml > "$out/inputs.sha256"

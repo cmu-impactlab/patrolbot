@@ -25,6 +25,7 @@ from patrolbot_bridge.control_protocol import (
     parse_reply,
     valid_request_id,
 )
+from patrolbot_bridge.drive_generations import DriveGenerations
 from patrolbot_bridge.epoch_runtime import EpochRuntime
 from patrolbot_bridge.lidar_state import LidarState
 from patrolbot_bridge.manual_active import manual_drive_bypass
@@ -104,7 +105,7 @@ def get_quaternion_from_euler(yaw):
 
 
 class PatrolBotBridge(Node):
-    def __init__(self, parameter_overrides=None):
+    def __init__(self, parameter_overrides=None, *, test_drive_generations=False):
         super().__init__('patrolbot_bridge', parameter_overrides=parameter_overrides)
 
         # Candidate near-field topic for a controlled sensor study. It is
@@ -205,6 +206,14 @@ class PatrolBotBridge(Node):
         self.declare_parameter('odom_expected_period', 0.05)
         self.server_ip = str(self.get_parameter('server_ip').value)
         self.server_port = int(self.get_parameter('server_port').value)
+        self._drive_generations = None
+        if test_drive_generations:
+            if (os.environ.get('PATROLBOT_ISOLATED_TEST') != '1'
+                    or set(os.listdir('/sys/class/net')) != {'lo'}
+                    or self.server_ip != '127.0.0.1'
+                    or not 0 < self.server_port <= 65535 or self.server_port == 7272):
+                raise ValueError('drive generation fixture requires isolated loopback and a test port')
+            self._drive_generations = DriveGenerations(self)
         self.CONNECT_TIMEOUT = float(self.get_parameter('connect_timeout').value)
         self.RECONNECT_DELAY = float(self.get_parameter('reconnect_delay').value)
 
@@ -2373,7 +2382,7 @@ class PatrolBotBridge(Node):
             tuning_hold=epoch.tuning_hold,
         )
 
-    def cmd_vel_callback(self, msg, info=None):
+    def cmd_vel_callback(self, msg, info=None, *, drive_holder=None):
         observations = getattr(self, '_tuning_observations', None)
         if observations is not None:
             self._tuning_velocity_observed('/cmd_vel', 'teleop_velocity_smoother', msg, info)
@@ -2387,8 +2396,15 @@ class PatrolBotBridge(Node):
             # Serialize all writes so DRIVE bytes can never interleave with an
             # idempotent hardware-control request on the TCP stream.
             with self._epoch.lock, self.sock_lock:
+                generations = getattr(self, '_drive_generations', None)
+                nonzero = msg.linear.x != 0.0 or msg.angular.z != 0.0
+                # Independent untagged zero stays available while admission
+                # is closed. It cannot renew, grant or retire a holder.
+                if (generations is not None and (nonzero or drive_holder is not None)
+                        and not generations.allows_locked(drive_holder)):
+                    return False
                 undock_drive = False
-                if msg.linear.x != 0.0 or msg.angular.z != 0.0:
+                if nonzero:
                     manual_undock = getattr(self, '_manual_undock', None)
                     if manual_undock is not None and manual_undock.busy:
                         return
@@ -2418,7 +2434,14 @@ class PatrolBotBridge(Node):
                         linear, angular, _ = clamp_drive(msg.linear.x, msg.angular.z)
                     else:
                         linear, angular, _ = policy.clamp(msg.linear.x, msg.angular.z)
-                self.sock.sendall(f'DRIVE:{linear}:{angular}\n'.encode('utf-8'))
+                try:
+                    self.sock.sendall(f'DRIVE:{linear}:{angular}\n'.encode('utf-8'))
+                except OSError:
+                    if generations is not None:
+                        generations.write_failed_locked(self.sock)
+                    raise
+                if generations is not None:
+                    return True
         except Exception:
             pass
 

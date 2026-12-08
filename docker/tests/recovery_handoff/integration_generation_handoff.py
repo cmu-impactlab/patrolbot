@@ -1,5 +1,6 @@
 """Exercise a test-only, generation-isolated handoff on the real ROS command chain."""
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -23,63 +24,6 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool
 from tf2_ros import StaticTransformBroadcaster
-
-
-class FixtureHandoff:
-    """Private graph tokens, one TCP session and an acknowledged close.
-
-    The ordinary bridge handler retains its normal limits and interlocks. This
-    probe requires one unchanged socket; it does not bind production DDS
-    publisher identity or make a socket replacement atomic with admission.
-    """
-
-    def __init__(self, bridge, first):
-        self.bridge = bridge
-        self.active = first
-        self.used = {first}
-        self.receipt = None
-        with bridge.sock_lock:
-            self.session = bridge._session_generation
-            self.socket = bridge.sock
-        assert self.socket is not None
-
-    def close(self, holder):
-        bridge = self.bridge
-        with bridge._epoch.lock, bridge.sock_lock:
-            if holder is not self.active:
-                return None
-            self.active = None
-            self.receipt = None
-            if bridge.sock is not self.socket or bridge._session_generation != self.session:
-                return None
-            try:
-                self.socket.sendall(b'DRIVE:0.0:0.0\n')
-            except OSError:
-                return None
-            self.receipt = object()
-            return self.receipt
-
-    def admit(self, holder, receipt):
-        bridge = self.bridge
-        with bridge._epoch.lock, bridge.sock_lock:
-            if (self.active is not None or receipt is None or receipt is not self.receipt
-                    or holder in self.used or bridge.sock is not self.socket
-                    or bridge._session_generation != self.session):
-                return False
-            self.receipt = None
-            self.used.add(holder)
-            self.active = holder
-            return True
-
-    def forward(self, holder, msg, info):
-        bridge = self.bridge
-        with bridge._epoch.lock:
-            with bridge.sock_lock:
-                if (holder is not self.active or bridge.sock is not self.socket
-                        or bridge._session_generation != self.session):
-                    return False
-            bridge.cmd_vel_callback(msg, info)
-            return True
 
 
 def transition(client, graph, node, change):
@@ -166,7 +110,9 @@ def isolated_handoff(tmp_path, monkeypatch):
     assert int(os.environ['ROS_DOMAIN_ID']) >= 90
     assert {path.name for path in Path('/sys/class/net').iterdir()} == {'lo'}
     monkeypatch.setenv('PATROLBOT_STATE_DIR', str(tmp_path))
-    with build_harness() as resources:
+    # Keep the production TCP timeout while both real graphs activate. The
+    # replacement tests explicitly drop the socket instead of waiting for it.
+    with build_harness(receive_timeout=3.0, test_drive_generations=True) as resources:
         yield resources
 
 
@@ -180,9 +126,11 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
     with ExitStack() as fixture:
         fake, bridge, client, _executor = isolated_handoff
         fixture.callback(release.set)
-        bridge.destroy_subscription(bridge.cmd_sub)
-        old, fresh = object(), object()
-        handoff = FixtureHandoff(bridge, old)
+        handoff = bridge._drive_generations
+        old = handoff.begin()
+        assert old is not None
+        fresh = None
+        session = bridge._session_generation
         publishers = {
             'producer': client.create_publisher(Twist, '/old/input/nav_controller', 10),
             'manual': client.create_publisher(Twist, '/fresh/input/joy', 10),
@@ -224,13 +172,13 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                     held.set()
             if retained:
                 assert release.wait(12.), 'old callback was never released'
-            accepted = handoff.forward(old, msg, info)
+            accepted = bridge.cmd_vel_callback(msg, info, drive_holder=old)
             if retained:
                 trace['retained_callback'].update(accepted=accepted, returned=time.monotonic())
                 handled.set()
 
         def fresh_callback(msg, info):
-            handoff.forward(fresh, msg, info)
+            bridge.cmd_vel_callback(msg, info, drive_holder=fresh)
 
         bridge.create_subscription(Twist, '/old/cmd_vel', old_callback, 10,
                                    callback_group=bridge._callbacks)
@@ -277,11 +225,12 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 zero = next(i for i, (_, line) in enumerate(wire()) if
                             i >= before and velocity(line) == (0., 0.))
                 trace['zero_wire_index'] = zero
-                assert not handoff.admit(fresh, None)
-                assert not handoff.admit(fresh, object())
-                assert not handoff.admit(old, receipt)
+                assert handoff.admit(None) is None
+                assert handoff.admit(object()) is None
+                assert handoff.begin() is None
                 bridge._epoch.require_lidar_seed()
-                assert handoff.admit(fresh, receipt)
+                fresh = handoff.admit(receipt)
+                assert fresh is not None and fresh is not old
                 trace['fresh_admitted_at'] = time.monotonic()
                 assert not bridge._manual_drive_allowed()
                 # A producer frame prepared under the old holder is emitted
@@ -290,7 +239,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 assert wait_until(lambda: (1, 'DRIVE:0.0:-0.1') in wire()[zero:], timeout=4.)
                 assert bridge._manual_drive_allowed()
                 assert handoff.close(old) is None
-                assert not handoff.admit(old, receipt)
+                assert handoff.admit(receipt) is None
                 delayed_producer = time.monotonic()
                 publishers['producer'].publish(late_command)
                 # This value was never sent before the handoff: old samples
@@ -321,12 +270,12 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 safety_zero = wire().index((1, 'DRIVE:0.0:0.0'), before_safety)
                 marker = Twist()
                 marker.linear.x = -0.
-                bridge.cmd_vel_callback(marker)
+                assert bridge.cmd_vel_callback(marker, drive_holder=fresh)
                 assert wait_until(lambda: (1, 'DRIVE:-0.0:0.0') in wire()[zero:])
                 trace['safety_at'] = safety_at
                 trace['safety_wire_index'] = safety_zero
             post = wire()[zero:]
-            assert fake.connections == 1 and bridge._session_generation == handoff.session
+            assert fake.connections == 1 and bridge._session_generation == session
             assert all(session == 1 and velocity(line)[0] == 0.
                        and velocity(line)[1] <= 0. for session, line in post), post
             assert trace['retained_callback']['accepted'] is False
@@ -339,24 +288,100 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
             (output / 'trace.json').write_text(json.dumps(trace, indent=2) + '\n')
 
 
-def test_close_receipt_cannot_admit_work_after_socket_replacement(isolated_handoff):
+@pytest.mark.parametrize('close_first', [True, False])
+def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
     fake, bridge, _client, _executor = isolated_handoff
-    old, fresh = object(), object()
-    handoff = FixtureHandoff(bridge, old)
-    receipt = handoff.close(old)
-    assert receipt is not None
-    assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in fake.received)
-    fake.drop_connection()
-    assert wait_until(lambda: fake.connections == 2 and bridge._link_connected
-                      and bridge._session_generation != handoff.session)
+    handoff = bridge._drive_generations
+    old = handoff.begin()
+    assert old is not None
+    session = bridge._session_generation
+    receipt = None
+    if close_first:
+        receipt = handoff.close(old)
+        assert receipt is not None
+        assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in fake.received)
     command = Twist()
     command.linear.x = .08
-    assert not handoff.admit(fresh, receipt)
-    assert not handoff.forward(old, command, None)
-    assert not handoff.forward(fresh, command, None)
+    pending = threading.Event()
+    release = threading.Event()
+
+    def queued():
+        pending.set()
+        assert release.wait(5.)
+        return bridge.cmd_vel_callback(command, drive_holder=old)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        callback = executor.submit(queued)
+        try:
+            assert pending.wait(2.)
+            fake.drop_connection()
+            assert wait_until(lambda: fake.connections == 2 and bridge._link_connected
+                              and bridge._session_generation != session and bridge._flags_at > 0)
+            bridge._manual_active_cb(Bool(data=True))
+            assert bridge._manual_drive_allowed()
+            assert handoff.admit(receipt) is None
+            assert handoff.begin() is None
+        finally:
+            release.set()
+        assert callback.result(timeout=2.) is False
+    assert handoff.close(old) is None
+    assert bridge.cmd_vel_callback(command) is False
+    # Untagged safety zero still has the ordinary writer on the new
+    # connection, even though motion admission cannot be reopened.
     marker = Twist()
     marker.linear.x = -0.
-    bridge.cmd_vel_callback(marker)
+    assert bridge.cmd_vel_callback(marker) is True
     assert wait_until(lambda: (2, 'DRIVE:-0.0:0.0') in fake.received)
     assert all(velocity(line) == (0., 0.) for session, line in fake.received
                if session == 2 and line.startswith('DRIVE:'))
+
+
+def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
+    fake, bridge, _client, _executor = isolated_handoff
+    fence = bridge._drive_generations
+    owner = fence.begin()
+    assert owner is not None
+    safety = Twist()
+    safety.angular.z = -0.
+    assert bridge.cmd_vel_callback(safety) is True
+    assert wait_until(lambda: (1, 'DRIVE:0.0:-0.0') in fake.received)
+    allowed = fence.allows_locked
+    checked = threading.Event()
+    release = threading.Event()
+    close_started = threading.Event()
+
+    def wait_inside_writer(holder):
+        assert bridge.sock_lock.locked()
+        result = allowed(holder)
+        checked.set()
+        assert release.wait(2.)
+        return result
+
+    def close():
+        close_started.set()
+        return fence.close(owner)
+
+    monkeypatch.setattr(fence, 'allows_locked', wait_inside_writer)
+    first = Twist()
+    first.linear.x = .08
+    marker = Twist()
+    marker.linear.x = -0.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = executor.submit(bridge.cmd_vel_callback, first, drive_holder=owner)
+        try:
+            assert checked.wait(2.), 'no writer reached the critical section'
+            retirement = executor.submit(close)
+            assert close_started.wait(2.)
+            assert not retirement.done()
+        finally:
+            release.set()
+        assert pending.result(timeout=2.) is True
+        receipt = retirement.result(timeout=2.)
+    assert receipt is not None
+    new = fence.admit(receipt)
+    assert new is not None
+    assert bridge.cmd_vel_callback(first, drive_holder=owner) is False
+    assert bridge.cmd_vel_callback(marker, drive_holder=new) is True
+    assert wait_until(lambda: (1, 'DRIVE:-0.0:0.0') in fake.received)
+    drive = [line for session, line in fake.received if session == 1 and line.startswith('DRIVE:')]
+    assert drive[-3:] == ['DRIVE:0.08:0.0', 'DRIVE:0.0:0.0', 'DRIVE:-0.0:0.0']

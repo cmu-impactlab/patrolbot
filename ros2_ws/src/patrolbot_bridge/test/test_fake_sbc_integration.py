@@ -475,7 +475,8 @@ def seed_harness(bridge, client_node):
 
 
 @contextmanager
-def build_harness(advertise_undock=True, source_timing=False):
+def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout=0.3,
+                  test_drive_generations=False):
     with NativeFixture(rclpy) as lifetime:
         fake = FakeSbc(advertise_undock=advertise_undock, source_timing=source_timing)
         lifetime.cleanups.append(fake.close)
@@ -486,10 +487,11 @@ def build_harness(advertise_undock=True, source_timing=False):
                 Parameter('server_ip', value='127.0.0.1'),
                 Parameter('server_port', value=fake.port),
                 Parameter('connect_timeout', value=0.2),
-                Parameter('receive_timeout', value=0.3),
+                Parameter('receive_timeout', value=receive_timeout),
                 Parameter('reconnect_delay', value=0.05),
                 Parameter('control_timeout', value=0.4),
-            ]
+            ],
+            test_drive_generations=test_drive_generations,
         ))
         client_node = lifetime.node(Node('fake_sbc_integration_client'))
         client_node.fake_amcl = amcl

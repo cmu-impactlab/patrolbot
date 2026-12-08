@@ -128,7 +128,7 @@ class PatrolBotBridge(Node):
         # Deadman evidence from the joystick teleop (see manual_active).
         self._manual_active_at = 0.0
         self.manual_sub = self.create_subscription(
-            Bool, '/patrolbot/manual_active', self._manual_active_cb, 10
+            Bool, '/patrolbot/manual_active', lambda msg, info: self._manual_active_cb(msg, info), 10
         )
         # Second deadman source: the dashboard on-screen teleop, relayed by
         # the Pi web bridge. A separate topic keeps the two publishers from
@@ -137,7 +137,8 @@ class PatrolBotBridge(Node):
         # (input/joy 8 > input/teleop 7).
         self._web_teleop_active_at = 0.0
         self.web_teleop_sub = self.create_subscription(
-            Bool, '/patrolbot/web_teleop_active', self._web_teleop_active_cb, 10
+            Bool, '/patrolbot/web_teleop_active',
+            lambda msg, info: self._web_teleop_active_cb(msg, info), 10
         )
         self.tf_broadcaster = TransformBroadcaster(self)
 

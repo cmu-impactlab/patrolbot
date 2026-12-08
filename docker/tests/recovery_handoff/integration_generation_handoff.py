@@ -119,7 +119,7 @@ def stop(process):
         pytest.fail(f'ROS child needed a forced kill: {process.args[0]}')
 
 
-def start_graph(stack, client, graph, output):
+def start_graph(stack, client, graph, output, *, scan='/scan', sonar='/sonar'):
     """Rebuild all stateful command stages with distinct velocity topics."""
     nav_path = ROOT / 'ros2_ws/src/patrolbot_navigation/config/nav2_params.yaml'
     defaults = ROOT / 'ros2_ws/src/patrolbot-launch/param/defaults'
@@ -129,7 +129,7 @@ def start_graph(stack, client, graph, output):
         ('nav2_velocity_smoother', 'velocity_smoother', 'velocity_smoother', nav,
          ('cmd_vel:=cmd_vel_nav',), True),
         ('nav2_collision_monitor', 'collision_monitor', 'collision_monitor', nav,
-         ('scan:=/scan', 'sonar:=/sonar'), True),
+         (f'/scan:={scan}', f'/sonar:={sonar}'), True),
         ('twist_mux', 'twist_mux', 'cmd_vel_mux', yaml.safe_load((defaults / 'mux.yaml').read_text()),
          (), False),
         ('nav2_velocity_smoother', 'velocity_smoother', 'teleop_velocity_smoother',

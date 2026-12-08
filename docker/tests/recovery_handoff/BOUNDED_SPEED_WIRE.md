@@ -1,14 +1,15 @@
 # Bounded Nav2 output through the real ROS and TCP path
 
-Generate `rpp-results.jsonl` with the existing offline
-`proposals/speed-preprojection/run-native.sh` on the projection branch
-`26c0359`. The fixture checks the captured projection bits and the original
-artifact checksum before replaying the 11 results. It uses one isolated
+The 11 captured RPP samples and their source, image and checksum are in
+`rpp-fixture/`. The runner checks the capture checksum, and the replay
+checks the recorded projection bits. Use the bundled capture or pass
+another evidence directory with the same file layout. It uses one isolated
 network namespace, a private ROS domain and a fake SBC on loopback:
 
 ```sh
 bash docker/tests/recovery_handoff/run-speed-wire.sh \
-  CACHED_IMAGE INTERFACE_INSTALL RPP_EVIDENCE NEW_EVIDENCE_DIRECTORY
+  CACHED_IMAGE INTERFACE_INSTALL docker/tests/recovery_handoff/rpp-fixture \
+  NEW_EVIDENCE_DIRECTORY
 ```
 
 The checked-in parameters drive both real muxes, both velocity smoothers

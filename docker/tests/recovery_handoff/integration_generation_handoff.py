@@ -305,9 +305,15 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
     pending = threading.Event()
     release = threading.Event()
 
+    def fresh_manual_eligible():
+        bridge._manual_active_cb(Bool(data=True))
+        with bridge._epoch.lock:
+            return bridge._manual_drive_allowed()
+
     def queued():
         pending.set()
         assert release.wait(5.)
+        assert fresh_manual_eligible()
         return bridge.cmd_vel_callback(command, drive_holder=old)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -317,13 +323,12 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
             fake.drop_connection()
             assert wait_until(lambda: fake.connections == 2 and bridge._link_connected
                               and bridge._session_generation != session and bridge._flags_at > 0)
-            bridge._manual_active_cb(Bool(data=True))
-            assert bridge._manual_drive_allowed()
+            assert wait_until(fresh_manual_eligible, timeout=3.)
             assert handoff.admit(receipt) is None
             assert handoff.begin() is None
         finally:
             release.set()
-        assert callback.result(timeout=2.) is False
+        accepted = callback.result(timeout=2.)
     assert handoff.close(old) is None
     assert bridge.cmd_vel_callback(command) is False
     # Untagged safety zero still has the ordinary writer on the new
@@ -332,8 +337,14 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
     marker.linear.x = -0.
     assert bridge.cmd_vel_callback(marker) is True
     assert wait_until(lambda: (2, 'DRIVE:-0.0:0.0') in fake.received)
-    assert all(velocity(line) == (0., 0.) for session, line in fake.received
-               if session == 2 and line.startswith('DRIVE:'))
+    with fake._lock:
+        replacement = [line for session, line in fake.received
+                       if session == 2 and line.startswith('DRIVE:')]
+    output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
+    (output / f'reconnect-close-first-{close_first}.json').write_text(
+        json.dumps({'accepted': accepted, 'replacement_wire': replacement}, indent=2) + '\n')
+    assert accepted is False
+    assert all(velocity(line) == (0., 0.) for line in replacement)
 
 
 def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
@@ -384,4 +395,6 @@ def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
     assert bridge.cmd_vel_callback(marker, drive_holder=new) is True
     assert wait_until(lambda: (1, 'DRIVE:-0.0:0.0') in fake.received)
     drive = [line for session, line in fake.received if session == 1 and line.startswith('DRIVE:')]
+    output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
+    (output / 'writer-before-close.json').write_text(json.dumps(drive, indent=2) + '\n')
     assert drive[-3:] == ['DRIVE:0.08:0.0', 'DRIVE:0.0:0.0', 'DRIVE:-0.0:0.0']

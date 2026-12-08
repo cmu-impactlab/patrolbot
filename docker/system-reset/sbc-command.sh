@@ -11,8 +11,13 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     *) echo 'Only reset service status and restart are permitted' >&2; exit 64 ;;
 esac
 
-# Bound restart and inspection together, including any stuck subprocesses.
-if ! timeout -s KILL 40 /bin/sh -eu -c '
+# Match the startup wrapper: use GNU timeout's process-group deadline.
+deadline_command=timeout
+if command -v gnutimeout >/dev/null 2>&1; then
+    deadline_command=gnutimeout
+fi
+
+if ! "$deadline_command" -s KILL 40 /bin/sh -eu -c '
     service_pid() {
         state=$(/bin/systemctl --user show patrolbot-server.service --property=ActiveState --property=MainPID) || return 1
         printf "%s\n" "$state" | awk '\''

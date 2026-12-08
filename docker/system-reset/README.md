@@ -181,7 +181,8 @@ The wrapper permits exactly `status` and `restart`; it rejects any other remote
 command. `status` uses `LoadState=loaded` output compatible with the SBC's older
 systemd (`--value` is unsupported there). `restart` bounds the service restart
 and passive listener inspection together to 40 seconds (including stuck child
-processes); the supervisor SSH timeout is 50 seconds, allowing the configured
+processes) using GNU `timeout` (`gnutimeout` where installed under that name).
+The supervisor SSH timeout is 50 seconds, allowing the configured
 5-second connection setup plus overhead. Before returning success, the service
 must be active with the same nonzero `MainPID` before and after `ss -4 -lntp`
 inspection. Its PID must own every observed IPv4 `:7272` listener, with at least

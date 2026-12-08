@@ -202,11 +202,11 @@ cat "$TEST_DIR/listeners"
 exit "${SS_STATUS:-0}"
 ''')
     executable('sleep', 'exec /bin/sleep 0.02\n')
-    executable('timeout', '''
-[ "$1 $2 $3" = '-s KILL 40' ] || exit 99
-shift 3
-exec ''' + shutil.which('timeout') + ''' -s KILL "${TEST_DEADLINE:-0.3}" "$@"
-''')
+    for name in ('timeout', 'gnutimeout'):
+        command = shutil.which(name)
+        if command:
+            executable(name, '[ "$1 $2 $3" = "-s KILL 40" ] || exit 99\nshift 3\n'
+                       f'exec "{command}" -s KILL "${{TEST_DEADLINE:-0.3}}" "$@"\n')
     (tmp_path / 'state').write_text('MainPID=1234\nActiveState=active\n')
     (tmp_path / 'listeners').write_text('LISTEN 0 5 0.0.0.0:7272 *:* users:(("server",pid=1234,fd=3))\n')
     script = Path(__file__).with_name('sbc-command.sh').read_text().replace(

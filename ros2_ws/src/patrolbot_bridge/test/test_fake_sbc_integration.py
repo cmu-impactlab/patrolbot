@@ -459,7 +459,7 @@ class FakeAmcl(Node):
         self.pose.publish(message)
 
 
-def seed_harness(bridge, client_node):
+def seed_harness(bridge, client_node, *, retry=False):
     assert wait_until(lambda: bridge._epoch.seed_tf_ready)
     publisher = client_node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
     assert wait_until(lambda: publisher.get_subscription_count() >= 2)
@@ -469,13 +469,30 @@ def seed_harness(bridge, client_node):
     message.pose.pose.orientation.w = 1.0
     for index in (0, 7, 35):
         message.pose.covariance[index] = 0.1
-    publisher.publish(message)
-    assert wait_until(lambda: bridge._epoch.commands_allowed)
-    client_node.destroy_publisher(publisher)
+    try:
+        publisher.publish(message)
+        if retry:
+            from patrolbot_bridge.epoch_recovery import EpochRecovery
+
+            deadline = time.monotonic() + 5.
+            while not wait_until(lambda: bridge._epoch.commands_allowed, timeout=.5):
+                assert time.monotonic() < deadline, bridge._epoch.status_stage
+                with bridge._epoch.lock:
+                    if (bridge._epoch.recovery.stage != EpochRecovery.WAIT_SEED
+                            or not bridge._epoch.seed_tf_ready):
+                        continue
+                    message.header.stamp = client_node.get_clock().now().to_msg()
+                publisher.publish(message)
+        else:
+            assert wait_until(lambda: bridge._epoch.commands_allowed)
+    finally:
+        if not retry:
+            client_node.destroy_publisher(publisher)
 
 
 @contextmanager
-def build_harness(advertise_undock=True, source_timing=False):
+def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout=0.3,
+                  test_drive_authority=None):
     with NativeFixture(rclpy) as lifetime:
         fake = FakeSbc(advertise_undock=advertise_undock, source_timing=source_timing)
         lifetime.cleanups.append(fake.close)
@@ -486,10 +503,11 @@ def build_harness(advertise_undock=True, source_timing=False):
                 Parameter('server_ip', value='127.0.0.1'),
                 Parameter('server_port', value=fake.port),
                 Parameter('connect_timeout', value=0.2),
-                Parameter('receive_timeout', value=0.3),
+                Parameter('receive_timeout', value=receive_timeout),
                 Parameter('reconnect_delay', value=0.05),
                 Parameter('control_timeout', value=0.4),
-            ]
+            ],
+            test_drive_authority=test_drive_authority,
         ))
         client_node = lifetime.node(Node('fake_sbc_integration_client'))
         client_node.fake_amcl = amcl
@@ -498,7 +516,7 @@ def build_harness(advertise_undock=True, source_timing=False):
         assert wait_until(lambda: bridge._link_connected)
         assert wait_until(lambda: bridge._pose_received)
         assert wait_until(lambda: bridge._charge_state_at > 0 and bridge._flags_at > 0)
-        seed_harness(bridge, client_node)
+        seed_harness(bridge, client_node, retry=test_drive_authority is not None)
         yield fake, bridge, client_node, executor
 
 

@@ -25,6 +25,7 @@ from patrolbot_bridge.control_protocol import (
     parse_reply,
     valid_request_id,
 )
+from patrolbot_bridge.drive_generations import DriveGenerations
 from patrolbot_bridge.epoch_runtime import EpochRuntime
 from patrolbot_bridge.lidar_state import LidarState
 from patrolbot_bridge.manual_active import manual_drive_bypass
@@ -104,7 +105,7 @@ def get_quaternion_from_euler(yaw):
 
 
 class PatrolBotBridge(Node):
-    def __init__(self, parameter_overrides=None):
+    def __init__(self, parameter_overrides=None, *, test_drive_authority=None):
         super().__init__('patrolbot_bridge', parameter_overrides=parameter_overrides)
 
         # Candidate near-field topic for a controlled sensor study. It is
@@ -127,7 +128,7 @@ class PatrolBotBridge(Node):
         # Deadman evidence from the joystick teleop (see manual_active).
         self._manual_active_at = 0.0
         self.manual_sub = self.create_subscription(
-            Bool, '/patrolbot/manual_active', self._manual_active_cb, 10
+            Bool, '/patrolbot/manual_active', lambda msg, info: self._manual_active_cb(msg, info), 10
         )
         # Second deadman source: the dashboard on-screen teleop, relayed by
         # the Pi web bridge. A separate topic keeps the two publishers from
@@ -136,7 +137,8 @@ class PatrolBotBridge(Node):
         # (input/joy 8 > input/teleop 7).
         self._web_teleop_active_at = 0.0
         self.web_teleop_sub = self.create_subscription(
-            Bool, '/patrolbot/web_teleop_active', self._web_teleop_active_cb, 10
+            Bool, '/patrolbot/web_teleop_active',
+            lambda msg, info: self._web_teleop_active_cb(msg, info), 10
         )
         self.tf_broadcaster = TransformBroadcaster(self)
 
@@ -205,6 +207,14 @@ class PatrolBotBridge(Node):
         self.declare_parameter('odom_expected_period', 0.05)
         self.server_ip = str(self.get_parameter('server_ip').value)
         self.server_port = int(self.get_parameter('server_port').value)
+        self._drive_generations = None
+        if test_drive_authority is not None:
+            if (os.environ.get('PATROLBOT_ISOLATED_TEST') != '1'
+                    or set(os.listdir('/sys/class/net')) != {'lo'}
+                    or self.server_ip != '127.0.0.1'
+                    or not 0 < self.server_port <= 65535 or self.server_port in (7000, 7272)):
+                raise ValueError('drive generation fixture requires isolated loopback and a test port')
+            self._drive_generations = DriveGenerations(self, test_drive_authority)
         self.CONNECT_TIMEOUT = float(self.get_parameter('connect_timeout').value)
         self.RECONNECT_DELAY = float(self.get_parameter('reconnect_delay').value)
 
@@ -2321,6 +2331,9 @@ class PatrolBotBridge(Node):
         if observations is not None:
             self._tuning_deadman_observed(
                 'physical', '/patrolbot/manual_active', 'patrolbot_joy_teleop', msg, info)
+        generations = getattr(self, '_drive_generations', None)
+        if generations is not None:
+            generations.observe_manual('physical', msg.data, info)
         if bool(getattr(msg, 'data', False)):
             self._manual_active_at = time.monotonic()
 
@@ -2332,10 +2345,13 @@ class PatrolBotBridge(Node):
         if observations is not None:
             self._tuning_deadman_observed(
                 'web', '/patrolbot/web_teleop_active', 'patrolbot_web_bridge', msg, info)
+        generations = getattr(self, '_drive_generations', None)
+        if generations is not None:
+            generations.observe_manual('web', msg.data, info)
         if bool(getattr(msg, 'data', False)):
             self._web_teleop_active_at = time.monotonic()
 
-    def _manual_drive_allowed(self):
+    def _manual_drive_allowed(self, evidence_at=None):
         # Scoped bypass: fresh deadman evidence AND no in-flight/unknown
         # owner (callers hold the epoch lock, like _lidar_ready). Localization
         # recovery stage, Nav2 readiness, AMCL pose freshness and map state do
@@ -2361,7 +2377,8 @@ class PatrolBotBridge(Node):
         # Either human channel's fresh evidence counts; a channel that stops
         # reporting simply ages out. F710-over-dashboard ordering is enforced
         # by the mux priorities, not by this predicate.
-        evidence_at = max(self._manual_active_at, self._web_teleop_active_at)
+        if evidence_at is None:
+            evidence_at = max(self._manual_active_at, self._web_teleop_active_at)
         return manual_drive_bypass(
             now - evidence_at,
             undock_hold=epoch.undock_hold,
@@ -2373,7 +2390,20 @@ class PatrolBotBridge(Node):
             tuning_hold=epoch.tuning_hold,
         )
 
-    def cmd_vel_callback(self, msg, info=None):
+    def _subscribe_test_drive(self, binding, callback=None):
+        if self._drive_generations is None:
+            raise RuntimeError('drive pipeline binding requires the isolated fixture')
+
+        def consume(msg, info):
+            if callback is not None:
+                callback(msg, info, binding)
+            else:
+                self.cmd_vel_callback(msg, info, drive_holder=binding)
+
+        return self.create_subscription(
+            Twist, f'/{binding.namespace}/cmd_vel', consume, 10, callback_group=self._callbacks)
+
+    def cmd_vel_callback(self, msg, info=None, *, drive_holder=None):
         observations = getattr(self, '_tuning_observations', None)
         if observations is not None:
             self._tuning_velocity_observed('/cmd_vel', 'teleop_velocity_smoother', msg, info)
@@ -2387,8 +2417,18 @@ class PatrolBotBridge(Node):
             # Serialize all writes so DRIVE bytes can never interleave with an
             # idempotent hardware-control request on the TCP stream.
             with self._epoch.lock, self.sock_lock:
+                generations = getattr(self, '_drive_generations', None)
+                nonzero = msg.linear.x != 0.0 or msg.angular.z != 0.0
+                # Independent untagged zero stays available while admission
+                # is closed. It cannot renew, grant or retire a holder.
+                if (generations is not None and (nonzero or drive_holder is not None)
+                        and not generations.allows_locked(drive_holder)):
+                    return False
+                if (nonzero and generations is not None
+                        and not generations.permits_motion_locked(drive_holder)):
+                    return False
                 undock_drive = False
-                if msg.linear.x != 0.0 or msg.angular.z != 0.0:
+                if nonzero:
                     manual_undock = getattr(self, '_manual_undock', None)
                     if manual_undock is not None and manual_undock.busy:
                         return
@@ -2418,7 +2458,14 @@ class PatrolBotBridge(Node):
                         linear, angular, _ = clamp_drive(msg.linear.x, msg.angular.z)
                     else:
                         linear, angular, _ = policy.clamp(msg.linear.x, msg.angular.z)
-                self.sock.sendall(f'DRIVE:{linear}:{angular}\n'.encode('utf-8'))
+                try:
+                    self.sock.sendall(f'DRIVE:{linear}:{angular}\n'.encode('utf-8'))
+                except OSError:
+                    if generations is not None:
+                        generations.write_failed_locked(self.sock)
+                    raise
+                if generations is not None:
+                    return True
         except Exception:
             pass
 
@@ -2429,6 +2476,8 @@ class PatrolBotBridge(Node):
     def destroy_node(self):
         if self._workers_stopped:
             return
+        if self._drive_generations is not None:
+            self._drive_generations.stop_peer_watch()
         self._stop_event.set()
         self._manual_undock.destroy()
         self._undock_turn.destroy()

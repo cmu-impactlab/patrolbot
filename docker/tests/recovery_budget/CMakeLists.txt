@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.16)
+project(patrolbot_offline_recovery_budget LANGUAGES CXX)
+
+find_package(ament_cmake REQUIRED)
+find_package(nav2_behavior_tree REQUIRED)
+
+add_library(patrolbot_offline_recovery_budget SHARED budget_bt_plugin.cpp)
+target_compile_features(patrolbot_offline_recovery_budget PRIVATE cxx_std_17)
+target_compile_options(patrolbot_offline_recovery_budget PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(patrolbot_offline_recovery_budget PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(patrolbot_offline_recovery_budget nav2_behavior_tree)

@@ -78,7 +78,7 @@ def test_partial_startup_cleanup_preserves_original_error_and_emits_evidence(cap
     namespace = dict(sys=SimpleNamespace(exc_info=lambda: (ValueError, None, None)),
         capture=capture, bridge=SimpleNamespace(destroy_node=lambda: None), readiness=unavailable, fake=None,
         node=None, executor=None, launch=None, base_launch=None, log=None,
-        rclpy=SimpleNamespace(ok=lambda: False), json=json,
+        rclpy=SimpleNamespace(ok=lambda: False), json=json, STALL_SCENARIOS=(),
         args=SimpleNamespace(output=SimpleNamespace(write_text=denied)))
     exec(compile(ast.Module(body=final, type_ignores=[]), '<runner teardown>', 'exec'), namespace)
     assert capture['failure'] == 'original startup error'
@@ -177,16 +177,44 @@ def test_bounded_stall_cancel_requires_real_recovery_and_unchanged_plant():
             check(dict(capture, **{key:value}))
 
 
+def test_transient_stall_requires_retry_then_arrival_without_cancel():
+    check = load_contract().validate_outcome
+    milestones = {'goal_accepted': 30., 'plant_thawed': 44., 'goal_result_received': 48.}
+    capture = dict(scenario='transient-stall', status=4, drive_nonzero=True,
+        distance_m=.4, position_error_m=.05, yaw_error_rad=.02, stopped=True,
+        terminal_observation_s=.6, terminal_feedback_fresh=True,
+        terminal_latched_drive='DRIVE:.08:0', terminal_commands=[(1, 'DRIVE:0:0')],
+        post_terminal_commands=[(1, 'DRIVE:0:0')],
+        frozen_start_pose=[1., 2., 0.], frozen_end_pose=[1., 2., 0.],
+        milestones_s=milestones, case_elapsed_s=49., stall_recovery_log=[
+            '[controller_server]: Failed to make progress',
+            '[local_costmap.local_costmap]: Received request to clear entirely the local_costmap',
+            '[controller_server]: Received a goal, begin computing control effort.'])
+    check(capture)
+    for key, value in [('status', 6), ('stopped', False), ('stall_recovery_log', []),
+                       ('frozen_end_pose', [1.01, 2., 0.]), ('case_elapsed_s', 121.),
+                       ('terminal_feedback_fresh', False), ('terminal_observation_s', .2),
+                       ('terminal_commands', [(1, 'DRIVE:.01:0')]),
+                       ('terminal_commands', [(1, 'DRIVE:0:0'), (1, 'DRIVE:.01:0')]),
+                       ('post_terminal_commands', [(1, 'DRIVE:.01:0'), (1, 'DRIVE:0:0')]),
+                       ('milestones_s', dict(milestones, plant_thawed=49.)),
+                       ('milestones_s', dict(milestones, cancel_requested=45.))]:
+        with pytest.raises(AssertionError):
+            check(dict(capture, **{key: value}))
+
+
 def test_actual_recovery_requires_both_cycles_motion_and_safe_terminal_state():
     check = load_contract().validate_outcome
     capture = dict(scenario='blocked-goal', status=6, case_elapsed_s=90., stopped=True,
-        terminal_latched_drive='DRIVE:0:0', terminal_commands=[],
+        terminal_latched_drive='DRIVE:0:0', terminal_commands=[], post_terminal_commands=[],
         terminal_observation_s=.6, terminal_feedback_fresh=True, drive_nonzero=True,
-        actual_recovery_stages=['backup', 'spin', 'wait'] * 2,
-        outer_recovery_stages=['clear', 'backup', 'spin', 'wait'] * 2 + ['clear'],
-        planner_failure_observed=True, full_outer_clears=3, navigate_error_code=204,
+        actual_recovery_stages=['backup', 'spin', 'wait'] * 2 + ['backup'],
+        outer_recovery_stages=['backup', 'clear', 'spin', 'wait'] * 2 + ['backup'],
+        planner_failure_observed=True, full_outer_clears=2, navigate_error_code=204,
         actual_backup_motion=True, actual_spin_motion=True)
     check(capture)
+    check(dict(capture, terminal_latched_drive='DRIVE:-.05:0',
+               terminal_commands=[(1, 'DRIVE:0:0')]))
     for key, value in [('status', 4), ('actual_recovery_stages', ['backup']),
         ('planner_failure_observed', False), ('full_outer_clears', 1),
         ('drive_nonzero', False), ('actual_backup_motion', False),
@@ -194,7 +222,9 @@ def test_actual_recovery_requires_both_cycles_motion_and_safe_terminal_state():
         ('case_elapsed_s', 121.), ('stopped', False),
         ('terminal_latched_drive', 'DRIVE:.1:0'), ('terminal_latched_drive', None),
         ('terminal_commands', [(1., 'DRIVE:0:.2')]), ('terminal_observation_s', .2),
-        ('terminal_feedback_fresh', False), ('outer_recovery_stages', ['clear', 'backup'])]:
+        ('post_terminal_commands', [(1., 'DRIVE:0:.2'), (1., 'DRIVE:0:0')]),
+        ('terminal_feedback_fresh', False),
+        ('outer_recovery_stages', ['clear', 'backup', 'spin', 'wait'] * 2 + ['clear'])]:
         with pytest.raises(AssertionError):
             check(dict(capture, **{key: value}))
 
@@ -206,9 +236,9 @@ def test_outer_recovery_pairs_both_costmaps_and_excludes_contextual_global_clear
     backup = '[behavior_server]: Running backup'
     spin = '[behavior_server]: Running spin'
     wait = '[behavior_server]: Running wait'
-    assert parse('\n'.join([local, global_, global_, backup, spin, wait,
-        local, global_, backup, spin, wait, local, global_, global_])) == [
-            'clear', 'backup', 'spin', 'wait'] * 2 + ['clear']
+    assert parse('\n'.join([backup, local, global_, global_, spin, wait,
+        backup, local, global_, spin, wait, backup, global_])) == [
+            'backup', 'clear', 'spin', 'wait'] * 2 + ['backup']
     assert parse('\n'.join([global_, backup])) == ['backup']
 
 
@@ -223,24 +253,25 @@ def test_recovery_evidence_waits_for_log_producer_shutdown(tmp_path, child_failu
     final = next(node.finalbody for node in source.body if isinstance(node, ast.Try))
     local = '[local_costmap.local_costmap]: Received request to clear entirely the local_costmap'
     global_ = '[global_costmap.global_costmap]: Received request to clear entirely the global_costmap'
-    cycle = [local, global_] + ['[behavior_server]: Running ' + name for name in ('backup', 'spin', 'wait')]
+    backup = '[behavior_server]: Running backup'
+    cycle = [backup, local, global_] + ['[behavior_server]: Running ' + name for name in ('spin', 'wait')]
     log_path = tmp_path / 'raw.log'
     log_path.write_text('\n'.join(cycle * 2))
     if child_failure:
         with log_path.open('a') as stream:
             stream.write('\n[lifecycle_mgr.py-1]: rcl_shutdown already called on the given context\n'
                 '[ERROR] [lifecycle_mgr.py-1]: process has died [pid 1, exit code 1, cmd lifecycle_mgr.py].')
-    def flush_last_clear():
+    def flush_last_backup():
         with log_path.open('a') as stream:
-            stream.write('\n' + local + '\n' + global_)
+            stream.write('\n' + backup)
     capture = {'scenario': 'blocked-goal'}
     def validate(value):
-        assert value['outer_recovery_stages'] == ['clear', 'backup', 'spin', 'wait'] * 2 + ['clear']
+        assert value['outer_recovery_stages'] == ['backup', 'clear', 'spin', 'wait'] * 2 + ['backup']
     namespace = dict(sys=SimpleNamespace(exc_info=lambda: (None, None, None)),
         capture=capture, bridge=None, fake=None, node=None, executor=None,
-        launch=None, base_launch=None, log=SimpleNamespace(close=flush_last_clear),
+        launch=None, base_launch=None, log=SimpleNamespace(close=flush_last_backup),
         log_path=log_path, navigation_log_offset=0,
-        rclpy=SimpleNamespace(ok=lambda: False), json=json, time=time,
+        rclpy=SimpleNamespace(ok=lambda: False), json=json, time=time, STALL_SCENARIOS=(),
         deadline=time.monotonic()+120, outer_recovery_stages=load_contract().outer_recovery_stages,
         validate_outcome=validate, args=SimpleNamespace(output=tmp_path / 'capture.json'))
     teardown = compile(ast.Module(body=final, type_ignores=[]), '<runner teardown>', 'exec')

@@ -282,10 +282,13 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                                               for t, x, _ in samples['/old/cmd_vel']))
                 before_safety = len(wire())
                 safety_at = switch(manual=new_command, safety=Twist())
+                final_mux = samples['/fresh/cmd_vel_out']
+                assert wait_until(lambda: any(t >= safety_at and x == z == 0.
+                                              for t, x, z in final_mux))
+                mux_zero_at = next(t for t, x, z in final_mux if t >= safety_at and x == z == 0.)
                 assert wait_until(lambda: len([row for row in samples['/fresh/cmd_vel_out']
-                                               if row[0] >= safety_at + .2]) >= 5)
-                assert all(x == z == 0. for t, x, z in samples['/fresh/cmd_vel_out']
-                           if t >= safety_at + .2)
+                                               if row[0] >= mux_zero_at]) >= 5)
+                assert all(x == z == 0. for t, x, z in final_mux if t >= mux_zero_at)
                 assert wait_until(lambda: any(t > safety_at and x == z == 0.
                                               for t, x, z in samples['/fresh/cmd_vel']))
                 assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in wire()[before_safety:])

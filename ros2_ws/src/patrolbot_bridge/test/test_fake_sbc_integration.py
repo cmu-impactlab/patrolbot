@@ -459,7 +459,7 @@ class FakeAmcl(Node):
         self.pose.publish(message)
 
 
-def seed_harness(bridge, client_node):
+def seed_harness(bridge, client_node, *, retry=False):
     assert wait_until(lambda: bridge._epoch.seed_tf_ready)
     publisher = client_node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
     assert wait_until(lambda: publisher.get_subscription_count() >= 2)
@@ -469,9 +469,24 @@ def seed_harness(bridge, client_node):
     message.pose.pose.orientation.w = 1.0
     for index in (0, 7, 35):
         message.pose.covariance[index] = 0.1
-    publisher.publish(message)
-    assert wait_until(lambda: bridge._epoch.commands_allowed)
-    client_node.destroy_publisher(publisher)
+    try:
+        publisher.publish(message)
+        if retry:
+            from patrolbot_bridge.epoch_recovery import EpochRecovery
+
+            deadline = time.monotonic() + 5.
+            while not wait_until(lambda: bridge._epoch.commands_allowed, timeout=.5):
+                assert time.monotonic() < deadline, bridge._epoch.status_stage
+                with bridge._epoch.lock:
+                    if (bridge._epoch.recovery.stage != EpochRecovery.WAIT_SEED
+                            or not bridge._epoch.seed_tf_ready):
+                        continue
+                    message.header.stamp = client_node.get_clock().now().to_msg()
+                publisher.publish(message)
+        else:
+            assert wait_until(lambda: bridge._epoch.commands_allowed)
+    finally:
+        client_node.destroy_publisher(publisher)
 
 
 @contextmanager
@@ -500,7 +515,7 @@ def build_harness(advertise_undock=True, source_timing=False, *, receive_timeout
         assert wait_until(lambda: bridge._link_connected)
         assert wait_until(lambda: bridge._pose_received)
         assert wait_until(lambda: bridge._charge_state_at > 0 and bridge._flags_at > 0)
-        seed_harness(bridge, client_node)
+        seed_harness(bridge, client_node, retry=test_drive_generations)
         yield fake, bridge, client_node, executor
 
 

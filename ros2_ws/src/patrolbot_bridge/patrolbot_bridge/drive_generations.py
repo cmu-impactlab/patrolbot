@@ -17,11 +17,12 @@ class DriveGenerations:
         self._receipt = None
         self._socket = None
         self._session = None
+        self._delivery_unknown = False
 
     def begin(self):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
-            if (self._socket is not None or bridge.sock is None
+            if (self._delivery_unknown or self._socket is not None or bridge.sock is None
                     or not bridge._link_connected or bridge._undock_active):
                 return None
             self._socket = bridge.sock
@@ -64,6 +65,7 @@ class DriveGenerations:
         """Retire delivery-unknown work without reusing a partial TCP line."""
         self._active = None
         self._receipt = None
+        self._delivery_unknown = True
         if self._bridge.sock is failed_socket:
             try:
                 failed_socket.shutdown(socket.SHUT_RDWR)

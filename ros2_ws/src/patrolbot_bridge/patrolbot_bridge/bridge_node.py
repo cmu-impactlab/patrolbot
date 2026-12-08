@@ -2330,6 +2330,9 @@ class PatrolBotBridge(Node):
         if observations is not None:
             self._tuning_deadman_observed(
                 'physical', '/patrolbot/manual_active', 'patrolbot_joy_teleop', msg, info)
+        generations = getattr(self, '_drive_generations', None)
+        if generations is not None:
+            generations.observe_manual('physical', msg.data, info)
         if bool(getattr(msg, 'data', False)):
             self._manual_active_at = time.monotonic()
 
@@ -2341,6 +2344,9 @@ class PatrolBotBridge(Node):
         if observations is not None:
             self._tuning_deadman_observed(
                 'web', '/patrolbot/web_teleop_active', 'patrolbot_web_bridge', msg, info)
+        generations = getattr(self, '_drive_generations', None)
+        if generations is not None:
+            generations.observe_manual('web', msg.data, info)
         if bool(getattr(msg, 'data', False)):
             self._web_teleop_active_at = time.monotonic()
 

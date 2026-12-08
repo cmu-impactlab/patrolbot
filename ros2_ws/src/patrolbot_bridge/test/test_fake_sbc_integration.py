@@ -486,7 +486,8 @@ def seed_harness(bridge, client_node, *, retry=False):
         else:
             assert wait_until(lambda: bridge._epoch.commands_allowed)
     finally:
-        client_node.destroy_publisher(publisher)
+        if not retry:
+            client_node.destroy_publisher(publisher)
 
 
 @contextmanager

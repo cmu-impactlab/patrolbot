@@ -501,9 +501,15 @@ def test_action_handle_cannot_borrow_manual_evidence(isolated_handoff):
         assert fresh is not None
         cmd.angular.z = -.1
         assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False
+        # Simulate a callback delivered late with a source timestamp from
+        # before the handoff, while the legacy receive timestamp is fresh.
+        bridge._web_teleop_active_cb(Bool(data=True), {'source_timestamp': fresh.admitted_at_ns})
+        assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False
         report(joy, '_manual_active_at')
         assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False
         assert bridge.cmd_vel_callback(Twist()) is True
         report(web, '_web_teleop_active_at')
         assert bridge.cmd_vel_callback(cmd, drive_holder=fresh) is True
         assert wait_until(lambda: (1, 'DRIVE:0.08:-0.1') in fake.received)
+        web.publish(Bool(data=False))
+        assert wait_until(lambda: bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False)

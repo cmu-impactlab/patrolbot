@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass
 from uuid import UUID
 
+from patrolbot_bridge.manual_active import MANUAL_ACTIVE_TIMEOUT
+
 
 @dataclass(frozen=True, eq=False)
 class NavigationOwner:
@@ -40,7 +42,7 @@ class PipelineBinding:
     owner: NavigationOwner | ManualOwner
     origin: object
     localization: object
-    admitted_at: float
+    admitted_at_ns: int
 
 
 class DriveGenerations:
@@ -61,6 +63,7 @@ class DriveGenerations:
         self._delivery_unknown = False
         self._used_namespaces = set()
         self._used_goals = set()
+        self._manual_observation = None
 
     def begin(self, authority, owner, namespace):
         bridge = self._bridge
@@ -100,8 +103,10 @@ class DriveGenerations:
             return None
         self._used_namespaces.add(namespace)
         epoch = self._bridge._epoch
+        self._manual_observation = None
         self._active = PipelineBinding(
-            namespace, owner, epoch.guard.epoch, epoch.recovery.token, time.monotonic())
+            namespace, owner, epoch.guard.epoch, epoch.recovery.token,
+            self._bridge.get_clock().now().nanoseconds)
         return self._active
 
     def close(self, authority, holder, owner):
@@ -136,9 +141,30 @@ class DriveGenerations:
         if isinstance(holder.owner, NavigationOwner):
             return (holder.localization == bridge._epoch.recovery.token
                     and bridge._epoch.commands_allowed and bridge._lidar_ready())
-        evidence = (bridge._manual_active_at if holder.owner.source == 'physical'
-                    else bridge._web_teleop_active_at)
-        return evidence > holder.admitted_at and bridge._manual_drive_allowed(evidence)
+        observation = self._manual_observation
+        if observation is None:
+            return False
+        stamp, evidence = observation
+        age = (bridge.get_clock().now().nanoseconds - stamp) / 1e9
+        return 0. <= age <= MANUAL_ACTIVE_TIMEOUT and bridge._manual_drive_allowed(evidence)
+
+    def observe_manual(self, source, active, info):
+        bridge = self._bridge
+        with bridge._epoch.lock:
+            holder = self._active
+            if (holder is None or not isinstance(holder.owner, ManualOwner)
+                    or holder.owner.source != source):
+                return
+            stamp = (info.get('source_timestamp') if isinstance(info, dict)
+                     else getattr(info, 'source_timestamp', None))
+            if type(stamp) is not int or stamp <= holder.admitted_at_ns:
+                return
+            age = (bridge.get_clock().now().nanoseconds - stamp) / 1e9
+            if not 0. <= age <= MANUAL_ACTIVE_TIMEOUT:
+                return
+            if self._manual_observation is not None and stamp <= self._manual_observation[0]:
+                return
+            self._manual_observation = (stamp, time.monotonic() if active else 0.)
 
     def write_failed_locked(self, failed_socket):
         """Retire delivery-unknown work without reusing a partial TCP line."""

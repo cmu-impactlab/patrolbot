@@ -1,6 +1,7 @@
 """Portable failure-path checks for the isolated connection generation."""
 import socket
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -14,7 +15,9 @@ def bridge_for(peer):
     epoch = SimpleNamespace(lock=threading.RLock(), guard=SimpleNamespace(epoch=1),
                             recovery=SimpleNamespace(token=object()))
     return SimpleNamespace(sock=peer, sock_lock=threading.Lock(), _epoch=epoch,
-                           _session_generation=3, _link_connected=True, _undock_active=False)
+                           _session_generation=3, _link_connected=True, _undock_active=False,
+                           get_clock=lambda: SimpleNamespace(
+                               now=lambda: SimpleNamespace(nanoseconds=time.time_ns())))
 
 
 @pytest.mark.parametrize('phase', ['before_begin', 'writing', 'retiring'])

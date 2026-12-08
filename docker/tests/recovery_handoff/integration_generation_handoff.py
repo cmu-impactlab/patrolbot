@@ -116,8 +116,12 @@ def isolated_handoff(tmp_path, monkeypatch):
         yield resources
 
 
-def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
+@pytest.mark.parametrize('fresh_forward', [False, True], ids=['turn', 'lower-forward'])
+def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward):
     output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
+    if fresh_forward:
+        output /= 'lower-forward'
+        output.mkdir()
     trace = {'passed': False, 'retained_callback': {}, 'stages': {}}
     held = threading.Event()
     release = threading.Event()
@@ -187,7 +191,11 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
         old_command, late_command, new_command = Twist(), Twist(), Twist()
         old_command.linear.x = .12
         late_command.linear.x = .18
-        new_command.angular.z = -.10
+        if fresh_forward:
+            new_command.linear.x = .08
+        else:
+            new_command.angular.z = -.10
+        new_drive = f'DRIVE:{new_command.linear.x}:{new_command.angular.z}'
         inputs = {'producer': old_command}
         input_lock = threading.Lock()
 
@@ -236,7 +244,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 # A producer frame prepared under the old holder is emitted
                 # late, while the fresh graph has an admitted manual owner.
                 switch(manual=new_command)
-                assert wait_until(lambda: (1, 'DRIVE:0.0:-0.1') in wire()[zero:], timeout=4.)
+                assert wait_until(lambda: (1, new_drive) in wire()[zero:], timeout=4.)
                 assert bridge._manual_drive_allowed()
                 assert handoff.close(old) is None
                 assert handoff.admit(receipt) is None
@@ -276,8 +284,9 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 trace['safety_wire_index'] = safety_zero
             post = wire()[zero:]
             assert fake.connections == 1 and bridge._session_generation == session
-            assert all(session == 1 and velocity(line)[0] == 0.
-                       and velocity(line)[1] <= 0. for session, line in post), post
+            assert all(peer_session == 1 and 0. <= x <= new_command.linear.x + 1e-9
+                       and new_command.angular.z - 1e-9 <= z <= 0.
+                       for peer_session, line in post for x, z in [velocity(line)]), post
             assert trace['retained_callback']['accepted'] is False
             assert all(velocity(line) == (0., 0.) for _, line in wire()[safety_zero:])
             trace['passed'] = True

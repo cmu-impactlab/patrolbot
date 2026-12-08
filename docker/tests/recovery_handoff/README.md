@@ -31,6 +31,9 @@ The tests require:
   reached the peer. The old graph continues publishing through its real
   smoother while the pending old callback is released. No old forward
   command reaches TCP. A stale close cannot retire the fresh owner.
+- In the lower-forward case, a fresh graph starts at 0.08 m/s after the
+  peer has seen retirement zero. No frame from the old 0.12/0.18 m/s
+  graph is admitted, even while it is still publishing.
 - A priority safety zero from the fresh real mux and smoother reaches
   the fake peer while manual input continues. The ordered TCP trace
   checks zero through teardown.

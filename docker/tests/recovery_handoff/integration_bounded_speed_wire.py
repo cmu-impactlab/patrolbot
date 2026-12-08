@@ -150,7 +150,7 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                     settle((0., 0.), request())
                     start = request(pair)
                     settle(pair, start)
-                        assert harness.wait_until(lambda: completed(pair, start), timeout=4.), (index, pair)
+                    assert harness.wait_until(lambda: completed(pair, start), timeout=4.), (index, pair)
                     assert_bounds(received(start), record['caps'])
                     trace['phases'].append({'case': 'rpp', 'index': index, 'at': start,
                                             'steady_wire_receipts': peers_at(pair, start)})

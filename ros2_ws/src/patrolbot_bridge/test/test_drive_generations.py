@@ -126,9 +126,10 @@ def test_reserved_children_share_only_the_original_live_parent(action):
     replacement_receipt = gate.retire_parent(authority, parent)
     assert replacement_receipt is not None
     assert not gate.allows_locked(next_holder)
-    assert gate.open_parent(authority, action, parent.goal) is None
+    assert gate.open_parent(authority, action, parent.goal, receipt=replacement_receipt) is None
     assert gate.reserve_child(authority, parent, uuid4()) is None
-    replacement = gate.open_parent(authority, action, uuid4())
+    assert gate.open_parent(authority, action, uuid4()) is None
+    replacement = gate.open_parent(authority, action, uuid4(), receipt=replacement_receipt)
     child = gate.reserve_child(authority, replacement, uuid4())
     # A late acknowledgement cannot consume Q's still-valid receipt.
     assert gate.admit(authority, replacement_receipt, pending, 'late',
@@ -172,6 +173,10 @@ def test_retirement_closes_pending_dispatch_even_without_an_accepted_holder(fail
     assert gate.begin(authority, ManualOwner('web'), 'manual') is None
     assert gate.admit(authority, None, ManualOwner('web'), 'manual') is None
     assert gate.admit(authority, child_receipt, ManualOwner('web'), 'manual') is None
+    assert gate.open_parent(authority, 'navigate_to_pose', uuid4()) is None
+    if failure != 'pending':
+        assert gate.open_parent(authority, 'navigate_to_pose', uuid4(),
+                                receipt=child_receipt) is None
     assert gate.reserve_child(authority, parent, uuid4()) is None
     assert gate._active is None
 
@@ -221,7 +226,7 @@ def test_late_acknowledgement_cannot_spend_replacement_receipt():
     parent = gate.open_parent(authority, 'navigate_to_pose', uuid4())
     pending = gate.reserve_child(authority, parent, uuid4())
     receipt = gate.retire_parent(authority, parent)
-    replacement = gate.open_parent(authority, 'navigate_to_pose', uuid4())
+    replacement = gate.open_parent(authority, 'navigate_to_pose', uuid4(), receipt=receipt)
     child = gate.reserve_child(authority, replacement, uuid4())
     assert receipt is not None
     # Exercise the old response while the receipt is valid, before Q takes the writer.

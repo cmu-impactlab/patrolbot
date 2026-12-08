@@ -81,7 +81,7 @@ class DriveGenerations:
         self._parent_connection = None
         self._pending = {}
 
-    def open_parent(self, authority, action, goal):
+    def open_parent(self, authority, action, goal, *, receipt=None):
         """Trusted outer admission, before any child dispatch (portable fixture only)."""
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
@@ -89,7 +89,9 @@ class DriveGenerations:
                     or self._active is not None or bridge._undock_active
                     or self._delivery_unknown or goal in self._used_goals
                     or bridge.sock is None or not bridge._link_connected
-                    or (self._socket is not None and not self._matches_connection_locked())):
+                    or receipt is not self._receipt
+                    or (self._socket is not None and
+                        (receipt is None or not self._matches_connection_locked()))):
                 return None
             parent = NavigationParent(action, goal)
             self._used_goals.add(goal)

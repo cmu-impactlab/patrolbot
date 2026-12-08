@@ -554,7 +554,8 @@ def test_portable_parent_lifetime_at_real_writer(isolated_handoff, outer):
                                    if line == 'DRIVE:0.0:0.0']) >= 2)
     with fake._lock:
         boundary = len(fake.received)
-    replacement = gate.open_parent(authority, outer, uuid4())
+    assert gate.open_parent(authority, outer, uuid4()) is None
+    replacement = gate.open_parent(authority, outer, uuid4(), receipt=receipt)
     fresh_child = gate.reserve_child(authority, replacement, uuid4())
     # A late response fails before consuming Q's zero receipt, even for another UUID.
     for accepted in (pending.child, uuid4()):

@@ -64,7 +64,9 @@ production hold. The private adapter cannot rearm after reconnect.
 
 1. `open_parent(authority, action, uuid)` captures a live outer capability and
    the current socket/session. Supported outer types are `navigate_to_pose`
-   and `navigate_through_poses`. Retired parent UUIDs cannot be reopened.
+   and `navigate_through_poses`. Retired parent UUIDs cannot be reopened. A
+   subsequent outer goal requires the prior writer close receipt before it
+   can reserve any children.
 2. Before sending a child goal, call `reserve_child(authority, parent, uuid)`
    and retain the returned exact dispatch object independently of BT handles.
 3. On the response, pass that dispatch to `begin` (first writer) or `admit`

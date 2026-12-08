@@ -236,8 +236,9 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                                    callback_group=bridge._callbacks)
         bridge.create_subscription(Twist, '/fresh/cmd_vel', fresh_callback, 10,
                                    callback_group=bridge._callbacks)
-        old_command, new_command = Twist(), Twist()
+        old_command, late_command, new_command = Twist(), Twist(), Twist()
         old_command.linear.x = .12
+        late_command.linear.x = .18
         new_command.angular.z = -.10
         inputs = {'producer': old_command}
         input_lock = threading.Lock()
@@ -291,10 +292,14 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 assert handoff.close(old) is None
                 assert not handoff.admit(old, receipt)
                 delayed_producer = time.monotonic()
-                publishers['producer'].publish(old_command)
-                assert wait_until(lambda: any(t > delayed_producer and x > .01
+                publishers['producer'].publish(late_command)
+                # This value was never sent before the handoff: old samples
+                # already in DDS queues cannot satisfy the first two checks.
+                assert wait_until(lambda: any(t > delayed_producer and x == .18
                                               for t, x, _ in samples['/old/cmd_vel_nav']))
-                assert wait_until(lambda: any(t > delayed_producer and x > .01
+                assert wait_until(lambda: any(t > delayed_producer and x > .14
+                                              for t, x, _ in samples['/old/cmd_vel_smoothed']))
+                assert wait_until(lambda: any(t > delayed_producer and x > .14
                                               for t, x, _ in samples['/old/cmd_vel']))
                 trace['late_producer_at'] = delayed_producer
                 # The old input now stays silent. Its real smoother continues
@@ -302,7 +307,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
                 tail = time.monotonic()
                 release.set()
                 assert handled.wait(2.)
-                assert wait_until(lambda: any(t > tail and x > .01
+                assert wait_until(lambda: any(t > tail and x > .14
                                               for t, x, _ in samples['/old/cmd_vel']))
                 before_safety = len(wire())
                 safety_at = switch(manual=new_command, safety=Twist())

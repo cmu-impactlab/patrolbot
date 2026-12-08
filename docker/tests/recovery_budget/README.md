@@ -78,3 +78,51 @@ writer is duplicated here; the existing synthetic owner remains globally
 latched until teardown, so this probe does not establish production parent
 ownership or actual zero DRIVE. Possession of the endpoint trusts the owner;
 UUID/token correlation does not verify the owner's physical effect.
+
+## Opt-in private request / real writer join
+
+```bash
+bash docker/tests/recovery_budget/run-offline.sh CACHED_NAV2_IMAGE NEW_EVIDENCE_DIR \
+  --bridge-wire CACHED_INTERFACE_INSTALL
+```
+
+This opt-in runs only `budget-reject-cancel`, for both outer navigation actions.
+The normal two-argument runner still runs all seven existing modes per tree.
+It uses a cached image (`--pull=never`), a read-only source mount, no network
+interfaces except isolated loopback (`--network=none`), and the existing fake
+SBC bound to `127.0.0.1:0`. No hardware address, public endpoint, or production
+configuration is added. The interface install is a read-only cached overlay.
+
+The fixture selects the actual outer request UUID before sending the ROS goal,
+opens its private `DriveGenerations` parent, and verifies the accepted handle
+matches. The accepted BackUp's UUID is supplied directly to a private subprocess
+through stdin. That subprocess reserves/binds the child and calls the real
+`PatrolBotBridge.cmd_vel_callback` with its immutable holder. This is **direct
+fixture admission**, not trusted production BT child dispatch or action-server
+admission. The bridge runs in a separate DDS domain from the navigator.
+
+The real patched navigator / BT guard sends its inherited socketpair retirement
+request with the actual blackboard parent UUID. The peer checks that parent,
+calls `DriveGenerations.retire_parent` at the real epoch/TCP writer, and requires
+a completed local zero write. It also waits for the fake peer to read that zero
+before replying with the matching UUID and request token. Wrong-parent,
+wrong-token, and previous-parent replies still challenge the real guard.
+
+The fake TCP capture must contain the old BackUp's `DRIVE:-0.05:0.0` before the
+retirement zero and only zero afterward. An output with the old holder is
+captured before closure and released after the fake peer reads zero; it must
+return `False`. The still-active cancel-rejecting BackUp keeps challenging the
+writer until forced fixture cleanup. An independent zero provides the final
+stream barrier. The capture correlates both parent UUIDs, the actual BackUp
+UUID, private request/reply bytes, fake port, continuous TCP session, all DRIVE
+lines, and the zero boundary. The original 120-second case alarm, 60-second
+recovery episode, BackUp-first ordering, and production bridge clamps remain.
+
+This join replaces the synthetic output only in the opt-in case. Its counters
+are fixture observations; it claims neither measured localization/feedback,
+production trust, SBC acknowledgment, nor motor stop. The replacement parent's
+no-child retirement reuses the exact preceding local-zero receipt; it does not
+exercise a fresh production source admission. Late acceptance remains covered
+by the existing synthetic mode and portable generation tests, not by this
+native wire case. The existing handoff suite separately exercises the full
+velocity graph and writer-lock races.

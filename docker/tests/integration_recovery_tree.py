@@ -17,6 +17,7 @@ import threading
 import time
 from functools import partial
 import xml.etree.ElementTree as ET
+from uuid import uuid4
 
 assert os.environ.get('PATROLBOT_ISOLATED_TEST') == '1'
 assert {p.name for p in Path('/sys/class/net').iterdir()} == {'lo'}
@@ -35,6 +36,7 @@ from rclpy.action.server import CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from tf2_ros import StaticTransformBroadcaster
+from unique_identifier_msgs.msg import UUID as GoalUUID
 from recovery_tree_capture import validate
 from recovery_budget.budget_capture import validate_budget
 from recovery_budget.retirement_fixture import SyntheticMotionFence, validate_retirement
@@ -46,7 +48,10 @@ parser.add_argument('--mode', choices=('exhaust', 'fault-clears', 'budget-follow
         'budget-thaw', *RETIREMENT_MODES),
     required=True)
 parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--bridge-wire', action='store_true',
+    help='fixture-only real bridge writer join for budget-reject-cancel')
 args = parser.parse_args()
+assert not args.bridge_wire or args.mode == 'budget-reject-cancel'
 budget_probe = args.mode.startswith('budget-')
 retirement_probe = args.mode in RETIREMENT_MODES
 target_x = 13.42 if args.mode == 'budget-thaw' else 1.
@@ -97,10 +102,16 @@ assert str(binary).startswith('/opt/patrolbot_nav2/install/'), 'patched producti
 capture.update(navigator_binary=str(binary), navigator_binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
 process = executor = node = None
 retire_local = retire_remote = None
+fence = None
 if retirement_probe:
     capture['acceptance_mode'] = 'offline-recovery-retirement-injected-actions'
     capture['case_started_at'] = started
-    fence = SyntheticMotionFence()
+    if args.bridge_wire:
+        from recovery_budget.bridge_wire_fixture import BridgeWireFence
+        fence = BridgeWireFence(args.output.with_name('bridge.log'))
+        capture['acceptance_mode'] = 'offline-private-retirement-real-bridge-direct-input'
+    else:
+        fence = SyntheticMotionFence()
     child_cleanup = threading.Event()
     release_late_goal = threading.Event()
     held_children = []
@@ -250,7 +261,10 @@ try:
                 if not request:
                     return
                 assert len(request) == 33 and request[:1] == b'R' and any(request[1:17])
-                fence.retire()
+                if args.bridge_wire:
+                    fence.retire_parent(request[1:17].hex())
+                else:
+                    fence.retire()
                 capture['retirement_parents'].append(request[1:17].hex())
                 # Challenge the real guard with a wrong parent and a wrong token.
                 wrong_parent = bytearray(b'A' + request[1:]); wrong_parent[1] ^= 1
@@ -264,6 +278,9 @@ try:
                 capture.setdefault('fence_response_at', acknowledged)
                 capture['retirement_ack_at'].append(acknowledged)
                 previous_reply = b'A' + request[1:]
+                if args.bridge_wire:
+                    capture.setdefault('private_replies', []).append(dict(
+                        request=request.hex(), reply=previous_reply.hex()))
                 retire_local.send(previous_reply)
 
         threading.Thread(target=retire_motion, daemon=True).start()
@@ -296,7 +313,15 @@ try:
     if args.tree == 'to-pose': goal.pose = pose
     elif hasattr(goal.poses,'goals'): goal.poses.header.frame_id = 'map'; goal.poses.goals = [pose]
     else: goal.poses = [pose]
-    handle = wait(client.send_goal_async(goal)); assert handle.accepted
+    goal_options = {}
+    if args.bridge_wire:
+        parent_id = uuid4()
+        fence.open_parent('navigate_to_pose' if args.tree == 'to-pose' else
+                          'navigate_through_poses', parent_id.hex)
+        goal_options['goal_uuid'] = GoalUUID(uuid=list(parent_id.bytes))
+    handle = wait(client.send_goal_async(goal, **goal_options)); assert handle.accepted
+    if args.bridge_wire:
+        assert bytes(handle.goal_id.uuid) == parent_id.bytes
     completed = wait(handle.get_result_async())
     capture['status'] = completed.status
     if budget_probe:
@@ -320,9 +345,16 @@ try:
             capture['child_active_before_cleanup'] = unsafe_child.is_active
         capture['accepted_before_second_goal'] = sum(e['event'] == 'accepted' for e in capture['motion_events'])
         capture['requests_before_second_goal'] = len(motion_requests)
-        second = wait(client.send_goal_async(goal))
+        if args.bridge_wire:
+            parent_id = uuid4()
+            fence.open_parent('navigate_to_pose' if args.tree == 'to-pose' else
+                              'navigate_through_poses', parent_id.hex)
+            goal_options['goal_uuid'] = GoalUUID(uuid=list(parent_id.bytes))
+        second = wait(client.send_goal_async(goal, **goal_options))
         assert second.accepted, 'replacement did not reach the navigator fence'
         capture['second_goal_id'] = bytes(second.goal_id.uuid).hex()
+        if args.bridge_wire:
+            assert capture['second_goal_id'] == parent_id.hex
         second_result = wait(second.get_result_async())
         capture['second_result_at'] = time.monotonic()
         capture['second_status'] = second_result.status
@@ -335,6 +367,14 @@ try:
         capture['accepted_after_second_goal'] = sum(e['event'] == 'accepted' for e in capture['motion_events'])
         capture['requests_after_direct'] = len(motion_requests)
         capture['output_fence'] = fence.snapshot()
+        if args.bridge_wire:
+            capture['bridge_wire'] = fence.check()
+            assert capture['bridge_wire']['parent'] == capture['goal_id']
+            assert capture['bridge_wire']['child'] == capture['unsafe_child_id']
+            assert [r['parent'] for r in capture['bridge_wire']['retirements']] == [
+                capture['goal_id'], capture['second_goal_id']]
+            for exchange in capture['private_replies']:
+                assert exchange['reply'] == '41' + exchange['request'][2:]
         capture['motion_events_before_shutdown'] = list(capture['motion_events'])
     capture['elapsed_s'] = time.monotonic()-started
     capture['contextual_clear_calls'] = capture['events'].count('clear-local') - capture['events'].count('clear-global')
@@ -356,6 +396,9 @@ finally:
     if executor is not None: executor.shutdown(timeout_sec=2.)
     if node is not None: node.destroy_node()
     if rclpy.ok(): rclpy.shutdown()
+    if args.bridge_wire and fence is not None:
+        if not fence.client.close():
+            capture['failure'] = 'bridge probe did not shut down cleanly'
     capture['elapsed_s'] = time.monotonic()-started
     if 'status' in capture:
         try:

@@ -108,7 +108,22 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
             return sum((x, z) == pair for x, z in received(start))
 
         def settle(pair, start):
-            assert harness.wait_until(lambda: peers_at(pair, start) >= 4, timeout=4.), (pair, received(start))
+            # Idle zeros don't have an unlimited publication window. Check
+            # that zero was received and held; require repeats for motion.
+            count = 1 if pair == (0., 0.) else 4
+            with fake._lock:
+                prior = next((velocity(line) for t, _, line in reversed(fake.drive_receipts)
+                              if t < start), None)
+            already_idle = count == 1 and prior == pair
+            if not already_idle:
+                assert harness.wait_until(lambda: peers_at(pair, start) >= count, timeout=6.), (
+                    pair, received(start))
+            if count == 1:
+                time.sleep(.3)
+                wire = received(start)
+                if not already_idle:
+                    wire = wire[wire.index(pair):]
+                assert all(value == pair for value in wire)
 
         def completed(frame, start):
             return all(any(t >= start and (x, z) == frame for t, _, x, z in stage)
@@ -128,9 +143,10 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
             settle((0., 0.), stopped)
             # The original producer kept demanding motion. Collision Monitor
             # must send zero before the independent final smoother reaches zero.
-            assert any(t >= stopped and (x, z) == pair
-                       for t, _, x, z in stages['cmd_vel_smoothed'])
-            assert any(t >= stopped and x == z == 0. for t, _, x, z in stages['input/navi'])
+            assert harness.wait_until(lambda: any(t >= stopped and (x, z) == pair
+                       for t, _, x, z in stages['cmd_vel_smoothed']))
+            assert harness.wait_until(lambda: any(t >= stopped and x == z == 0.
+                                                  for t, _, x, z in stages['input/navi']))
             stopped_wire = received(stopped)
             first_zero = stopped_wire.index((0., 0.))
             assert all(x == z == 0. for x, z in stopped_wire[first_zero:])

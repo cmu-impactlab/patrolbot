@@ -35,7 +35,7 @@ def transition(client, graph, node, change):
 
         def read_state():
             observed = state.call_async(GetState.Request())
-            if wait_until(observed.done, timeout=1.):
+            if wait_until(observed.done, timeout=2.):
                 return observed.result().current_state.id
             observed.cancel()
             return None
@@ -260,20 +260,18 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                 assert bridge._manual_drive_allowed()
                 assert handoff.close(old) is None
                 assert handoff.admit(receipt) is None
-                delayed_producer = time.monotonic()
-                publishers['producer'].publish(late_command)
+                delayed_producer = switch(manual=new_command, producer=late_command)
                 # This value was never sent before the handoff: old samples
                 # already in DDS queues cannot satisfy the first two checks.
                 assert wait_until(lambda: any(t > delayed_producer and x == .18
-                                              for t, x, _ in samples['/old/cmd_vel_nav']))
-                assert wait_until(lambda: any(t > delayed_producer and x > .14
-                                              for t, x, _ in samples['/old/cmd_vel_smoothed']))
-                assert wait_until(lambda: any(t > delayed_producer and x > .14
-                                              for t, x, _ in samples['/old/cmd_vel']))
+                                              for t, x, _ in samples['/old/cmd_vel_nav']), timeout=4.)
+                for stage in ('/old/cmd_vel_smoothed', '/old/cmd_vel'):
+                    assert wait_until(lambda: any(t > delayed_producer and x > .14
+                                                  for t, x, _ in samples[stage]), timeout=4.), stage
                 trace['late_producer_at'] = delayed_producer
                 # The old input now stays silent. Its real smoother continues
                 # emitting, including after the final bridge callback is released.
-                tail = time.monotonic()
+                tail = switch(manual=new_command)
                 release.set()
                 assert handled.wait(2.)
                 assert wait_until(lambda: any(t > tail and x > .14

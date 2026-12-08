@@ -87,7 +87,10 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
                     })
             bridge.cmd_vel_callback(msg, info)
 
-        bridge.create_subscription(Twist, '/trial/cmd_vel', forward, 10)
+        # Keep measurement callbacks from contending with bridge services.
+        ingress_group = MutuallyExclusiveCallbackGroup()
+        bridge.create_subscription(
+            Twist, '/trial/cmd_vel', forward, 10, callback_group=ingress_group)
         observation_groups = []
         for key, samples in stages.items():
             def receive(msg, info, samples=samples):
@@ -96,7 +99,9 @@ def test_bounded_rpp_pairs_through_real_ros_and_tcp(tmp_path, monkeypatch):
 
             group = MutuallyExclusiveCallbackGroup()
             observation_groups.append(group)
-            client.create_subscription(Twist, '/trial/' + key, receive, 10, callback_group=group)
+            # Trace readers must not hold up the real reliable command path.
+            client.create_subscription(
+                Twist, '/trial/' + key, receive, qos_profile_sensor_data, callback_group=group)
         active_lock = threading.Lock()
         active = ('nav', 0., 0., '')
 

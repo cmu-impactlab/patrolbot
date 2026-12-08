@@ -21,7 +21,7 @@ def stamp(seconds):
 def joy(now, lb=False, rb=False, lt=False, rt=False, linear=0.0):
     return SimpleNamespace(
         header=SimpleNamespace(stamp=stamp(now)),
-        buttons=[0, 0, 0, 0, int(lb), int(rb)],
+        buttons=[0, 0, 0, 0, int(lb), int(rb), 0, 0, 0, 0, 0],
         axes=[0.0, linear, -1.0 if lt else 1.0, 0.0, 0.0,
               -1.0 if rt else 1.0, 0.0, 0.0])
 
@@ -151,7 +151,11 @@ def teleop(monkeypatch):
     spec = importlib.util.spec_from_file_location('teleop_under_test', SCRIPTS / 'patrolbot_joy_teleop.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.JoyTeleop()
+    node = module.JoyTeleop()
+    node.now += .01
+    node.joy_cb(joy(node.now))
+    node.now += .01
+    return node
 
 
 def chord(teleop):
@@ -245,9 +249,28 @@ def test_tuning_enabled_restart_does_not_replay_an_already_held_controller(teleo
     restarted.tick()
     assert not restarted.active and restarted.lin_cmd == 0
     restarted.joy_cb(joy(restarted.now, rb=False))
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now, rb=False))
+    restarted.now += .02
     restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
     restarted.tick()
     assert restarted.active and restarted.lin_cmd > 0
+
+
+def test_standalone_restart_requires_fresh_neutral_and_new_press(teleop):
+    restarted = type(teleop)()
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
+    assert not restarted.active and all(not client.calls for client in restarted.nav_cancels.values())
+    restarted.joy_cb(joy(restarted.now))
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))  # timestamp did not advance
+    assert not restarted.active and all(not client.calls for client in restarted.nav_cancels.values())
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now))
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
+    restarted.tick()
+    assert restarted.active and 0 < restarted.lin_cmd < .30
 
 
 def test_tuning_policy_updates_cached_caps_only_under_acknowledged_idle_hold(teleop):
@@ -369,7 +392,10 @@ def test_delayed_cancel_cannot_toggle_an_abandoned_chord(teleop, abandon):
 def test_toggle_requires_fresh_known_commissioned_state(teleop, changes):
     teleop._base_state_cb(state(teleop.now, **changes))
     chord(teleop)
-    cancel_done(teleop)
+    if changes.get('link_connected') is False:
+        assert all(not client.calls for client in teleop.nav_cancels.values())
+    else:
+        cancel_done(teleop)
     assert not power_client(teleop).calls
 
 
@@ -425,12 +451,112 @@ def test_reconnect_or_joy_timeout_cannot_rearm_a_held_chord(teleop):
     teleop.now += 0.5
     teleop.tick()
     teleop.joy_cb(joy(teleop.now, True, True, True, True))
-    cancel_done(teleop)
+    assert all(not client.calls for client in teleop.nav_cancels.values())
     assert not power_client(teleop).calls
     teleop._base_state_cb(state(teleop.now, generation=2))
     teleop.joy_cb(joy(teleop.now, True, True, True, True))
     teleop.tick()
     assert not power_client(teleop).calls
+
+
+@pytest.mark.parametrize('timer_detects_gap', [False, True])
+def test_receiver_gap_resets_trim_and_requires_a_fresh_neutral_frame(teleop, timer_detects_gap):
+    message = joy(teleop.now, rb=True, linear=1.0)
+    message.buttons[0] = 1
+    teleop.joy_cb(message)
+    teleop.tick()
+    assert teleop.active and teleop.max_lin == .25 and teleop.lin_cmd > 0.
+    cancel_done(teleop)
+    before = teleop.now
+    teleop.now += .55
+    if timer_detects_gap:
+        teleop.tick()
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    teleop.joy_cb(joy(before))  # a queued pre-gap release
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    teleop.tick()
+    assert not teleop.active and teleop.lin_tgt == 0.
+    assert teleop.max_lin == .30 and not teleop._operator_linear_trim
+    assert all(len(client.calls) == 1 for client in teleop.nav_cancels.values())
+
+    teleop.now += .1
+    teleop.joy_cb(joy(teleop.now))
+    assert not teleop.active
+    teleop.now += .1
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    teleop.tick()
+    assert teleop.active and 0. < teleop.lin_cmd < .30
+    assert all(len(client.calls) == 2 for client in teleop.nav_cancels.values())
+
+
+@pytest.mark.parametrize('blocked', [
+    {'link_connected': False}, {'estop_pressed': True}, {'fault_flags': 1},
+])
+def test_hardware_recovery_does_not_admit_input_until_new_neutral_and_rb(teleop, blocked):
+    teleop._base_state_cb(state(teleop.now))
+    message = joy(teleop.now, rb=True, linear=1.0)
+    message.buttons[0] = 1
+    teleop.joy_cb(message)
+    teleop.tick()
+    assert teleop.max_lin == .25 and teleop.lin_cmd > 0.
+    teleop.now += .1
+    teleop._base_state_cb(state(teleop.now, **blocked))
+    teleop.joy_cb(joy(teleop.now))  # release while hardware is still blocked
+    assert not teleop.active and teleop.lin_cmd == 0.
+    teleop.now += .1
+    generation = 2 if blocked.get('link_connected') is False else 1
+    teleop._base_state_cb(state(teleop.now, generation=generation))
+    teleop.joy_cb(joy(teleop.now - .05))  # delayed release from before recovery
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    teleop.tick()
+    assert not teleop.active and teleop.lin_cmd == 0.
+    assert teleop.max_lin == (.30 if generation == 2 else .25)
+    teleop.now += .1
+    teleop.joy_cb(joy(teleop.now))
+    teleop.now += .1
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    teleop.tick()
+    assert teleop.active and teleop.lin_cmd > 0.
+
+
+def test_live_controller_trim_changes_targets_but_not_deadman_or_angular_axis(teleop):
+    idle = joy(teleop.now)
+    idle.buttons[0] = 1
+    teleop.joy_cb(idle)
+    teleop.tick()
+    assert teleop.max_lin == .25 and not teleop.active
+    assert all(not client.calls for client in teleop.nav_cancels.values())
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
+    for _ in range(30):
+        teleop.tick()
+    assert teleop.lin_cmd == .25 and teleop.ang_cmd == 0.
+    trimmed = joy(teleop.now, rb=True, linear=1.0)
+    trimmed.buttons[0] = 1
+    teleop.joy_cb(trimmed)
+    teleop.tick()
+    assert teleop.active and teleop.max_lin == .20
+    assert .20 < teleop.lin_cmd < .25 and teleop.ang_cmd == 0.
+    teleop.joy_cb(trimmed)
+    assert teleop.max_lin == .20  # autorepeat is not a new press
+    assert all(len(client.calls) == 1 for client in teleop.nav_cancels.values())
+
+
+def test_controller_trim_rounding_cannot_exceed_a_fractional_cap_or_floor(teleop):
+    teleop.lin_cap, teleop.max_lin = .297, .285
+    teleop.ang_cap, teleop.max_ang = .694, .66
+    up = joy(teleop.now, rb=True, linear=1.)
+    up.buttons[3] = up.buttons[1] = 1
+    up.axes[0] = 1.
+    teleop.joy_cb(up)
+    assert teleop.lin_tgt == .297 and teleop.ang_tgt == .694
+
+    teleop.min_lin, teleop.min_ang = .054, .104
+    teleop.max_lin, teleop.max_ang = .076, .16
+    down = joy(teleop.now, rb=True, linear=1.)
+    down.buttons[0] = down.buttons[2] = 1
+    down.axes[0] = 1.
+    teleop.joy_cb(down)
+    assert teleop.lin_tgt == .054 and teleop.ang_tgt == .104
 
 
 def test_existing_rb_takeover_retries_cancel_and_holds_zero_after_release(teleop):
@@ -480,6 +606,7 @@ def test_gap_without_timer_cannot_preserve_an_old_pending_chord(teleop):
 
 def test_input_acquisition_age_is_rechecked_in_delayed_cancel_callback(teleop):
     teleop._base_state_cb(state(teleop.now))
+    teleop.now += .38
     teleop.joy_cb(joy(teleop.now - 0.36))
     teleop.joy_cb(joy(teleop.now - 0.35, True, True, True, True))
     teleop.now += 0.1
@@ -538,7 +665,9 @@ def test_abandoned_chord_cannot_restore_rb_drive_before_full_release(teleop, aba
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     teleop.tick()
     assert teleop.messages[-1].linear.x == 0.0
+    teleop.now += .02
     teleop.joy_cb(joy(teleop.now))
+    teleop.now += .02
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.0))
     teleop.tick()
     assert teleop.messages[-1].linear.x > 0.0
@@ -711,6 +840,13 @@ def test_restarted_teleop_requires_its_own_reply_and_keeps_deadman_semantics(tel
         nav_status(restarted, name)
     restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
     restarted.tick()
+    assert not restarted.active and restarted.lin_cmd == 0.
+    assert all(not client.calls for client in restarted.nav_cancels.values())
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now))
+    restarted.now += .02
+    restarted.joy_cb(joy(restarted.now, rb=True, linear=1.))
+    restarted.tick()
     assert restarted.active and restarted.lin_cmd > 0.
     old.finish(SimpleNamespace(return_code=0, goals_canceling=[]))
     restarted.joy_cb(joy(restarted.now))
@@ -735,6 +871,13 @@ def test_joy_loss_then_late_cancellation_never_restores_drive_or_manual_bypass(t
     assert [m for m in teleop.messages if hasattr(m, 'data')][-1].data is False
     counts = [len(client.calls) for client in teleop.nav_cancels.values()]
     teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    assert not teleop.active and teleop.lin_tgt == teleop.lin_cmd == 0.
+    assert [len(client.calls) for client in teleop.nav_cancels.values()] == counts
+    teleop.now += .02
+    teleop.joy_cb(joy(teleop.now))
+    teleop.now += .02
+    teleop.joy_cb(joy(teleop.now, rb=True, linear=1.))
+    assert teleop.active
     assert [len(client.calls) for client in teleop.nav_cancels.values()] == [n + 1 for n in counts]
 
 

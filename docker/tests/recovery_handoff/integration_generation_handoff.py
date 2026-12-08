@@ -20,6 +20,7 @@ from test_collision_monitor_integration import CollisionHarness
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import TransformStamped, Twist
 from lifecycle_msgs.srv import ChangeState, GetState
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool
@@ -168,6 +169,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                 return [(session, line) for session, line in fake.received if line.startswith('DRIVE:')]
 
         samples = trace['stages']
+        observation_groups = []
         for topic in ('/old/cmd_vel_nav', '/old/cmd_vel_smoothed', '/old/input/navi',
                       '/old/cmd_vel', '/fresh/cmd_vel_out', '/fresh/cmd_vel'):
             samples[topic] = []
@@ -175,7 +177,9 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
             def observe(msg, _info, topic=topic):
                 samples[topic].append([time.monotonic(), msg.linear.x, msg.angular.z])
 
-            client.create_subscription(Twist, topic, observe, 100)
+            group = MutuallyExclusiveCallbackGroup()
+            observation_groups.append(group)
+            client.create_subscription(Twist, topic, observe, 10, callback_group=group)
 
         capture = threading.Event()
         capture_lock = threading.Lock()

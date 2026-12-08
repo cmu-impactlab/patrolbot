@@ -34,3 +34,29 @@ def test_unknown_delivery_invalidates_grant_and_shuts_down_socket(phase):
     assert gate.close(owner) is None
     with bridge._epoch.lock, bridge.sock_lock:
         assert not gate.allows_locked(owner)
+
+
+def test_partly_delivered_zero_ends_stream_without_a_receipt():
+    class PartialWriter:
+        def sendall(self, command):
+            writer.sendall(command[:8])
+            raise OSError('short write followed by connection failure')
+
+        def shutdown(self, how):
+            writer.shutdown(how)
+
+    writer, peer = socket.socketpair()
+    with writer, peer:
+        peer.settimeout(1.)
+        bridge = SimpleNamespace(sock=PartialWriter(), sock_lock=threading.Lock(),
+                                 _epoch=SimpleNamespace(lock=threading.RLock()),
+                                 _session_generation=3, _link_connected=True,
+                                 _undock_active=False)
+        gate = DriveGenerations(bridge)
+        owner = gate.begin()
+        assert owner is not None
+        assert gate.close(owner) is None
+        assert gate.admit(None) is None
+        with peer.makefile('rb') as stream:
+            assert stream.readline() == b'DRIVE:0.'
+            assert stream.read() == b''

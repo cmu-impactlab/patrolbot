@@ -4,7 +4,7 @@ name: patrolbot
 #   LOCALHOST = Pi/container-local discovery only (safer default)
 #   SUBNET    = expose the full unauthenticated ROS graph to the LAN
 x-patrolbot-config:
-  ros_discovery_range: &ros_discovery_range SUBNET
+  ros_discovery_range: &ros_discovery_range LOCALHOST
 
 x-common: &common
   image: ${PATROLBOT_IMAGE:?set PATROLBOT_IMAGE in docker/.env or pass --env-file docker/.env}

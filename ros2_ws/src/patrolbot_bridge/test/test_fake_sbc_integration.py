@@ -590,6 +590,14 @@ def test_manual_deadman_admits_drive_on_the_wire_while_localization_is_held(harn
     assert wait_until(lambda: manual.get_subscription_count() >= 1)
     assert wait_until(lambda: command.get_subscription_count() >= 1)
 
+    # Model the completed-undock handoff: only newer ROS evidence may drive.
+    cutoff = bridge.get_clock().now().nanoseconds
+    bridge._manual_undock.input_after_ns = cutoff
+    bridge._manual_active_cb(Bool(data=True))
+    bridge._manual_active_cb(Bool(data=True), {'source_timestamp': cutoff})
+    bridge._manual_active_cb(Bool(data=True), {'source_timestamp': cutoff - 1})
+    assert bridge._manual_active_at == 0.0
+
     twist = Twist()
     twist.linear.x = 0.05
     command.publish(twist)
@@ -631,6 +639,14 @@ def test_dashboard_deadman_admits_drive_on_the_wire_while_localization_is_held(
     command = client_node.create_publisher(Twist, '/cmd_vel', 10)
     assert wait_until(lambda: web.get_subscription_count() >= 1)
     assert wait_until(lambda: command.get_subscription_count() >= 1)
+
+    # Model the completed-undock handoff: only newer ROS evidence may drive.
+    cutoff = bridge.get_clock().now().nanoseconds
+    bridge._manual_undock.input_after_ns = cutoff
+    bridge._web_teleop_active_cb(Bool(data=True))
+    bridge._web_teleop_active_cb(Bool(data=True), {'source_timestamp': cutoff})
+    bridge._web_teleop_active_cb(Bool(data=True), {'source_timestamp': cutoff - 1})
+    assert bridge._web_teleop_active_at == 0.0
 
     twist = Twist()
     twist.linear.x = 0.05

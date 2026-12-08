@@ -57,3 +57,51 @@ demonstrates overlapping distinct graphs and an atomic holder check at
 the TCP writer. It cannot authenticate production DDS publishers, bind
 Nav2 goal identities, or authorize real motion or release from a
 production hold. The private adapter cannot rearm after reconnect.
+
+## Offline parent/child lifetime slice (#65)
+
+`DriveGenerations` now supplies a portable, trusted in-process adapter:
+
+1. `open_parent(authority, action, uuid)` captures a live outer capability and
+   the current socket/session. Supported outer types are `navigate_to_pose`
+   and `navigate_through_poses`. Retired parent UUIDs cannot be reopened.
+2. Before sending a child goal, call `reserve_child(authority, parent, uuid)`
+   and retain the returned exact dispatch object independently of BT handles.
+3. On the response, pass that dispatch to `begin` (first writer) or `admit`
+   (with the preceding close receipt), with `parent=parent` and
+   `accepted_child=response_uuid`. A UUID pair alone, a different UUID, a
+   foreign capability, or a consumed reservation cannot admit a writer.
+4. Close the child's binding with `close` before reporting its terminal event.
+   This consumes the child, writes zero, and leaves its parent live for another
+   reservation. A replacement child still needs the completed close receipt.
+5. `retire_parent` invalidates pending reservations and its accepted writer
+   under the same epoch/socket locks as motion output, then completes the local
+   zero before returning a receipt. It cannot change another active owner.
+   Pending-only retirement also closes initial admission. A stale retirement
+    cannot reissue a receipt. Between children, retirement requires the exact
+    child-close receipt and replaces it; a lost receipt leaves admission
+    closed. Socket replacement and write failure stay closed.
+
+Manual owners and direct `NavigationOwner(None, uuid)` actions keep their
+existing admission path after any live parent has retired. A child-close
+receipt can admit the parent's next child, but cannot admit a different
+owner while the parent is live. The direct-action fixture closes before reporting
+success/abort, including delayed terminal cleanup after a replacement owner.
+The existing graph tests retain old producer/smoother/callback output, manual
+source-timestamp checks, safety zero, socket replacement, and writer ordering.
+New portable checks cover capabilities, one-shot reservations, both outer
+identities, sequential children, pending-only retirement, failed/lost zero,
+and late responses before a replacement consumes its valid receipt. New
+native cases run the portable lifetime adapter at the real bridge writer;
+the existing C++ mux/smoother/Collision Monitor graphs are unchanged.
+
+Remaining integration: this does **not** wire Nav2 outer admission/preemption,
+BT `async_send_goal`/replacement sends/late-response tracking, actual controller
+or behavior server selection, or correlated typed progress-failure handling.
+Those hooks must retain these capabilities and close before reporting terminal
+or retirement completion. The native lifetime cases deliberately inject the
+trusted calls; they do not prove actual BT child association. Generation topics
+still attribute a subscription, not a DDS publisher. No DDS authentication or
+production action-ingress protection is provided. Normal construction remains
+off, and enabling this adapter still requires the existing isolated loopback
+checks and a nonproduction port.

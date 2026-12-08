@@ -9,8 +9,21 @@ from patrolbot_bridge.manual_active import MANUAL_ACTIVE_TIMEOUT
 
 
 @dataclass(frozen=True, eq=False)
+class NavigationParent:
+    """Opaque live outer admission; UUID knowledge is not this capability."""
+
+    action: str
+    goal: UUID
+
+    def __post_init__(self):
+        if (self.action not in ('navigate_to_pose', 'navigate_through_poses')
+                or not isinstance(self.goal, UUID) or not self.goal.int):
+            raise ValueError('invalid navigation parent')
+
+
+@dataclass(frozen=True, eq=False)
 class NavigationOwner:
-    """An accepted child and its parent, captured by a trusted admission caller."""
+    """One-shot child dispatch, or a direct accepted action when parent is None."""
 
     parent: UUID | None
     child: UUID
@@ -64,41 +77,108 @@ class DriveGenerations:
         self._used_namespaces = set()
         self._used_goals = set()
         self._manual_observation = None
+        self._parent = None
+        self._parent_connection = None
+        self._pending = {}
 
-    def begin(self, authority, owner, namespace):
+    def open_parent(self, authority, action, goal):
+        """Trusted outer admission, before any child dispatch (portable fixture only)."""
+        bridge = self._bridge
+        with bridge._epoch.lock, bridge.sock_lock:
+            if (authority is not self._authority or self._parent is not None
+                    or self._active is not None or bridge._undock_active
+                    or self._delivery_unknown or goal in self._used_goals
+                    or bridge.sock is None or not bridge._link_connected
+                    or (self._socket is not None and not self._matches_connection_locked())):
+                return None
+            parent = NavigationParent(action, goal)
+            self._used_goals.add(goal)
+            self._parent = parent
+            self._parent_connection = (bridge.sock, bridge._session_generation)
+            return parent
+
+    def reserve_child(self, authority, parent, child):
+        """Call before sending; retain this exact record across response timeouts."""
+        bridge = self._bridge
+        with bridge._epoch.lock, bridge.sock_lock:
+            if (authority is not self._authority or parent is None or parent is not self._parent
+                    or self._delivery_unknown or child in self._used_goals
+                    or self._parent_connection != (bridge.sock, bridge._session_generation)
+                    or not bridge._link_connected or bridge.sock is None
+                    or (self._socket is not None and not self._matches_connection_locked())):
+                return None
+            owner = NavigationOwner(parent.goal, child)
+            self._used_goals.add(child)
+            self._pending[owner] = parent
+            return owner
+
+    def retire_parent(self, authority, parent, *, child_receipt=None):
+        """Invalidate pending/accepted children and finish local zero under writer locks."""
+        bridge = self._bridge
+        with bridge._epoch.lock, bridge.sock_lock:
+            if authority is not self._authority or parent is None or parent is not self._parent:
+                return None
+            self._parent = None
+            self._pending.clear()
+            holder = self._active
+            self._active = None
+            # Even a parent retired before the first acknowledgement closes begin().
+            if self._socket is None:
+                self._socket, self._session = self._parent_connection
+            elif holder is None and (child_receipt is None or child_receipt is not self._receipt):
+                # A lost child-close receipt cannot be recovered by retiring its parent.
+                self._receipt = None
+                return None
+            return self._zero_locked()
+
+    def begin(self, authority, owner, namespace, *, parent=None, accepted_child=None):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
             if (authority is not self._authority or self._delivery_unknown
                     or self._socket is not None or bridge.sock is None
-                    or not bridge._link_connected or bridge._undock_active):
+                    or not bridge._link_connected or bridge._undock_active
+                    or (self._parent_connection is not None and self._parent_connection != (
+                        bridge.sock, bridge._session_generation))):
                 return None
-            binding = self._bind_locked(owner, namespace)
+            binding = self._bind_locked(owner, namespace, parent, accepted_child)
             if binding is None:
                 return None
             self._socket = bridge.sock
             self._session = bridge._session_generation
             return binding
 
-    def admit(self, authority, receipt, owner, namespace):
+    def admit(self, authority, receipt, owner, namespace, *, parent=None, accepted_child=None):
         bridge = self._bridge
         with bridge._epoch.lock, bridge.sock_lock:
             if (authority is not self._authority or receipt is None or receipt is not self._receipt
                     or not self._matches_connection_locked() or bridge._undock_active):
                 return None
-            binding = self._bind_locked(owner, namespace)
+            binding = self._bind_locked(owner, namespace, parent, accepted_child)
             if binding is not None:
                 self._receipt = None
             return binding
 
-    def _bind_locked(self, owner, namespace):
+    def _bind_locked(self, owner, namespace, parent, accepted_child):
         if (not isinstance(namespace, str) or not namespace.isascii()
                 or not namespace.isidentifier() or namespace in self._used_namespaces):
             return None
+        if self._parent is not None and (
+            not isinstance(owner, NavigationOwner) or owner.parent != self._parent.goal
+        ):
+            return None
         if isinstance(owner, NavigationOwner):
-            goals = {owner.parent, owner.child} - {None}
-            if goals & self._used_goals:
-                return None
-            self._used_goals.update(goals)
+            if owner.parent is not None:
+                if (parent is None or parent is not self._parent
+                        or self._pending.get(owner) is not parent
+                        or self._parent_connection != (
+                            self._bridge.sock, self._bridge._session_generation)
+                        or accepted_child != owner.child):
+                    return None
+                del self._pending[owner]
+            else:
+                if parent is not None or owner.child in self._used_goals:
+                    return None
+                self._used_goals.add(owner.child)
         elif not isinstance(owner, ManualOwner):
             return None
         self._used_namespaces.add(namespace)
@@ -116,15 +196,19 @@ class DriveGenerations:
                     or holder is not self._active or owner is not holder.owner):
                 return None
             self._active = None
-            if not self._matches_connection_locked() or bridge._undock_active:
-                return None
-            try:
-                self._socket.sendall(b'DRIVE:0.0:0.0\n')
-            except OSError:
-                self.write_failed_locked(self._socket)
-                return None
-            self._receipt = object()
-            return self._receipt
+            return self._zero_locked()
+
+    def _zero_locked(self):
+        self._receipt = None
+        if not self._matches_connection_locked() or self._bridge._undock_active:
+            return None
+        try:
+            self._socket.sendall(b'DRIVE:0.0:0.0\n')
+        except OSError:
+            self.write_failed_locked(self._socket)
+            return None
+        self._receipt = object()
+        return self._receipt
 
     def allows_locked(self, holder):
         """Must hold both writer locks from this check through the actual write."""
@@ -171,6 +255,8 @@ class DriveGenerations:
         self._active = None
         self._receipt = None
         self._delivery_unknown = True
+        self._parent = None
+        self._pending.clear()
         if self._bridge.sock is failed_socket:
             try:
                 failed_socket.shutdown(socket.SHUT_RDWR)

@@ -153,8 +153,9 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
         fake, bridge, client, _executor, authority = isolated_handoff
         fixture.callback(release.set)
         handoff = bridge._drive_generations
-        owner = NavigationOwner(uuid4(), uuid4())
-        old = handoff.begin(authority, owner, 'old')
+        parent = handoff.open_parent(authority, 'navigate_to_pose', uuid4())
+        owner = handoff.reserve_child(authority, parent, uuid4())
+        old = handoff.begin(authority, owner, 'old', parent=parent, accepted_child=owner.child)
         assert old is not None
         manual = ManualOwner('physical')
         session = bridge._session_generation
@@ -250,7 +251,7 @@ def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff, fresh_forward)
                 assert handoff.close(object(), old, owner) is None
                 assert handoff.close(
                     authority, old, NavigationOwner(owner.parent, owner.child)) is None
-                receipt = handoff.close(authority, old, owner)
+                receipt = handoff.retire_parent(authority, parent)
                 assert receipt is not None
                 assert wait_until(lambda: any(velocity(line) == (0., 0.) for _, line in wire()[before:]))
                 zero = next(i for i, (_, line) in enumerate(wire()) if
@@ -389,8 +390,9 @@ def test_work_cannot_cross_socket_replacement(isolated_handoff, close_first):
 def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
     fake, bridge, _client, _executor, authority = isolated_handoff
     fence = bridge._drive_generations
-    action = NavigationOwner(uuid4(), uuid4())
-    owner = fence.begin(authority, action, 'old')
+    parent = fence.open_parent(authority, 'navigate_to_pose', uuid4())
+    action = fence.reserve_child(authority, parent, uuid4())
+    owner = fence.begin(authority, action, 'old', parent=parent, accepted_child=action.child)
     assert owner is not None
     safety = Twist()
     safety.angular.z = -0.
@@ -410,7 +412,7 @@ def test_retirement_waits_for_an_inflight_writer(isolated_handoff, monkeypatch):
 
     def close():
         close_started.set()
-        return fence.close(authority, owner, action)
+        return fence.retire_parent(authority, parent)
 
     monkeypatch.setattr(fence, 'allows_locked', wait_inside_writer)
     first = Twist()
@@ -450,8 +452,13 @@ def test_action_handle_cannot_borrow_manual_evidence(isolated_handoff):
     # topic. The test process owns this endpoint and its admission authority.
     def execute(handle):
         owner = NavigationOwner(None, UUID(bytes=bytes(handle.goal_id.uuid)))
-        admitted.append((owner, fence.begin(authority, owner, 'accepted')))
-        if finish.wait(15.):
+        binding = fence.begin(authority, owner, 'accepted')
+        admitted.append((owner, binding))
+        try:
+            completed = finish.wait(15.)
+        finally:
+            fence.close(authority, binding, owner)
+        if completed:
             handle.succeed()
         else:
             handle.abort()
@@ -513,3 +520,66 @@ def test_action_handle_cannot_borrow_manual_evidence(isolated_handoff):
         assert wait_until(lambda: (1, 'DRIVE:0.08:-0.1') in fake.received)
         web.publish(Bool(data=False))
         assert wait_until(lambda: bridge.cmd_vel_callback(cmd, drive_holder=fresh) is False)
+        finish.set()
+        terminal = response.result().get_result_async()
+        assert wait_until(terminal.done)
+        with bridge._epoch.lock, bridge.sock_lock:
+            assert fence.allows_locked(fresh)
+            assert not fence.allows_locked(binding)
+
+
+@pytest.mark.parametrize('outer', ['navigate_to_pose', 'navigate_through_poses'])
+def test_portable_parent_lifetime_at_real_writer(isolated_handoff, outer):
+    """Trusted fixture adapter, not a claim of BT dispatch/server ingress wiring."""
+    fake, bridge, _client, _executor, authority = isolated_handoff
+    gate = bridge._drive_generations
+    parent = gate.open_parent(authority, outer, uuid4())
+    first = gate.reserve_child(authority, parent, uuid4())
+    holder = gate.begin(authority, first, 'first', parent=parent, accepted_child=first.child)
+    assert holder is not None
+    old = Twist()
+    old.linear.x = .12
+    assert bridge.cmd_vel_callback(old, drive_holder=holder) is True
+    # A terminal FollowPath closes its child; a retry/recovery can use P again.
+    receipt = gate.close(authority, holder, first)
+    second = gate.reserve_child(authority, parent, uuid4())
+    retry = gate.admit(authority, receipt, second, 'retry',
+                       parent=parent, accepted_child=second.child)
+    assert retry is not None
+    assert bridge.cmd_vel_callback(old, drive_holder=retry) is True
+    pending = gate.reserve_child(authority, parent, uuid4())
+    receipt = gate.retire_parent(authority, parent)
+    assert receipt is not None
+    assert wait_until(lambda: len([line for _, line in fake.received
+                                   if line == 'DRIVE:0.0:0.0']) >= 2)
+    with fake._lock:
+        boundary = len(fake.received)
+    replacement = gate.open_parent(authority, outer, uuid4())
+    fresh_child = gate.reserve_child(authority, replacement, uuid4())
+    # A late response fails before consuming Q's zero receipt, even for another UUID.
+    for accepted in (pending.child, uuid4()):
+        assert gate.admit(authority, receipt, pending, 'late',
+                          parent=parent, accepted_child=accepted) is None
+    fresh = gate.admit(authority, receipt, fresh_child, 'fresh',
+                       parent=replacement, accepted_child=fresh_child.child)
+    assert fresh is not None
+    assert gate.retire_parent(authority, parent) is None
+    assert gate.close(authority, retry, second) is None
+    assert bridge.cmd_vel_callback(old, drive_holder=holder) is False
+    assert bridge.cmd_vel_callback(old, drive_holder=retry) is False
+    command = Twist()
+    command.linear.x = .08
+    assert bridge.cmd_vel_callback(command, drive_holder=fresh) is True
+    assert wait_until(lambda: (1, 'DRIVE:0.08:0.0') in fake.received[boundary:])
+    assert bridge.cmd_vel_callback(Twist()) is True
+    assert gate.retire_parent(authority, replacement) is not None
+    assert bridge.cmd_vel_callback(command, drive_holder=fresh) is False
+    marker = Twist()
+    marker.angular.z = -0.
+    assert bridge.cmd_vel_callback(marker) is True
+    assert wait_until(lambda: (1, 'DRIVE:0.0:-0.0') in fake.received[boundary:])
+    with fake._lock:
+        tail = [line for _, line in fake.received[boundary:] if line.startswith('DRIVE:')]
+    assert all(velocity(line) in ((0., 0.), (.08, 0.)) for line in tail), tail
+    output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
+    (output / f'parent-lifetime-{outer}.json').write_text(json.dumps(tail, indent=2) + '\n')

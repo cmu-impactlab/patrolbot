@@ -1,0 +1,357 @@
+"""Exercise a test-only, generation-isolated handoff on the real ROS command chain."""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'ros2_ws/src/patrolbot_bridge/test'))
+sys.path.insert(0, str(ROOT / 'ros2_ws/src/patrolbot_navigation/test'))
+from test_fake_sbc_integration import build_harness, wait_until
+from test_collision_monitor_integration import CollisionHarness
+from ament_index_python.packages import get_package_prefix
+from geometry_msgs.msg import TransformStamped, Twist
+from lifecycle_msgs.srv import ChangeState, GetState
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan, PointCloud2
+from std_msgs.msg import Bool
+from tf2_ros import StaticTransformBroadcaster
+
+
+class FixtureHandoff:
+    """Private graph tokens, one TCP session and an acknowledged close.
+
+    The ordinary bridge handler retains its normal limits and interlocks. This
+    probe requires one unchanged socket; it does not bind production DDS
+    publisher identity or make a socket replacement atomic with admission.
+    """
+
+    def __init__(self, bridge, first):
+        self.bridge = bridge
+        self.active = first
+        self.used = {first}
+        self.receipt = None
+        with bridge.sock_lock:
+            self.session = bridge._session_generation
+            self.socket = bridge.sock
+        assert self.socket is not None
+
+    def close(self, holder):
+        bridge = self.bridge
+        with bridge._epoch.lock, bridge.sock_lock:
+            if holder is not self.active:
+                return None
+            self.active = None
+            self.receipt = None
+            if bridge.sock is not self.socket or bridge._session_generation != self.session:
+                return None
+            try:
+                self.socket.sendall(b'DRIVE:0.0:0.0\n')
+            except OSError:
+                return None
+            self.receipt = object()
+            return self.receipt
+
+    def admit(self, holder, receipt):
+        bridge = self.bridge
+        with bridge._epoch.lock, bridge.sock_lock:
+            if (self.active is not None or receipt is None or receipt is not self.receipt
+                    or holder in self.used or bridge.sock is not self.socket
+                    or bridge._session_generation != self.session):
+                return False
+            self.receipt = None
+            self.used.add(holder)
+            self.active = holder
+            return True
+
+    def forward(self, holder, msg, info):
+        bridge = self.bridge
+        with bridge._epoch.lock:
+            with bridge.sock_lock:
+                if (holder is not self.active or bridge.sock is not self.socket
+                        or bridge._session_generation != self.session):
+                    return False
+            bridge.cmd_vel_callback(msg, info)
+            return True
+
+
+def transition(client, graph, node, change):
+    service = client.create_client(ChangeState, f'/{graph}/{node}/change_state')
+    state = client.create_client(GetState, f'/{graph}/{node}/get_state')
+    try:
+        assert service.wait_for_service(timeout_sec=8.), node
+        request = ChangeState.Request()
+        request.transition.id = change
+        future = service.call_async(request)
+        if wait_until(future.done, timeout=2.):
+            assert future.result().success, (graph, node, change)
+        else:
+            future.cancel()
+        expected = {1: 2, 3: 3, 4: 2, 2: 1}[change]
+        # State readback tolerates a lost lifecycle reply without retrying the mutation.
+        for _ in range(3):
+            observed = state.call_async(GetState.Request())
+            if wait_until(observed.done, timeout=1.):
+                assert observed.result().current_state.id == expected, (graph, node, change)
+                return
+            observed.cancel()
+        pytest.fail(f'{graph}/{node} did not confirm lifecycle state {expected}')
+    finally:
+        client.destroy_client(service)
+        client.destroy_client(state)
+
+
+def stop(process):
+    assert process.poll() is None, process.returncode
+    process.terminate()
+    try:
+        assert process.wait(timeout=5.) in (0, -15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5.)
+        pytest.fail(f'ROS child needed a forced kill: {process.args[0]}')
+
+
+def start_graph(stack, client, graph, output):
+    """Rebuild all stateful command stages with distinct velocity topics."""
+    nav_path = ROOT / 'ros2_ws/src/patrolbot_navigation/config/nav2_params.yaml'
+    defaults = ROOT / 'ros2_ws/src/patrolbot-launch/param/defaults'
+    nav = yaml.safe_load(nav_path.read_text())
+    nodes = [
+        ('twist_mux', 'twist_mux', 'nav_command_mux', nav, ('cmd_vel_out:=cmd_vel_nav',), False),
+        ('nav2_velocity_smoother', 'velocity_smoother', 'velocity_smoother', nav,
+         ('cmd_vel:=cmd_vel_nav',), True),
+        ('nav2_collision_monitor', 'collision_monitor', 'collision_monitor', nav,
+         ('scan:=/scan', 'sonar:=/sonar'), True),
+        ('twist_mux', 'twist_mux', 'cmd_vel_mux', yaml.safe_load((defaults / 'mux.yaml').read_text()),
+         (), False),
+        ('nav2_velocity_smoother', 'velocity_smoother', 'teleop_velocity_smoother',
+         yaml.safe_load((defaults / 'smoother.yaml').read_text()),
+         ('cmd_vel:=cmd_vel_out', 'cmd_vel_smoothed:=cmd_vel'), True),
+    ]
+    params = output / f'{graph}-params.yaml'
+    params.write_text(yaml.safe_dump({f'/{graph}/{name}': config[name]
+                                      for _, _, name, config, _, _ in nodes}))
+    for package, exe, name, _, remaps, lifecycle in nodes:
+        with (output / f'{graph}-{name}.log').open('w') as log:
+            args = [str(Path(get_package_prefix(package)) / 'lib' / package / exe),
+                    '--ros-args', '-r', f'__ns:=/{graph}', '-r', f'__node:={name}',
+                    '--params-file', str(params)]
+            for remap in remaps:
+                args += ['-r', remap]
+            process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        stack.callback(stop, process)
+        if lifecycle:
+            transition(client, graph, name, 1)
+            stack.callback(transition, client, graph, name, 2)
+            transition(client, graph, name, 3)
+            stack.callback(transition, client, graph, name, 4)
+
+
+def velocity(line):
+    return tuple(map(float, line.split(':')[1:]))
+
+
+@pytest.fixture
+def isolated_handoff(tmp_path, monkeypatch):
+    assert os.environ.get('PATROLBOT_ISOLATED_TEST') == '1'
+    assert os.environ.get('PATROLBOT_RUN_INTEGRATION') == '1'
+    assert int(os.environ['ROS_DOMAIN_ID']) >= 90
+    assert {path.name for path in Path('/sys/class/net').iterdir()} == {'lo'}
+    monkeypatch.setenv('PATROLBOT_STATE_DIR', str(tmp_path))
+    with build_harness() as resources:
+        yield resources
+
+
+def test_old_graph_cannot_inherit_a_fresh_owner(isolated_handoff):
+    output = Path(os.environ['HANDOFF_EVIDENCE_DIR'])
+    trace = {'passed': False, 'retained_callback': {}, 'stages': {}}
+    held = threading.Event()
+    release = threading.Event()
+    handled = threading.Event()
+
+    with ExitStack() as fixture:
+        fake, bridge, client, _executor = isolated_handoff
+        fixture.callback(release.set)
+        bridge.destroy_subscription(bridge.cmd_sub)
+        old, fresh = object(), object()
+        handoff = FixtureHandoff(bridge, old)
+        publishers = {
+            'producer': client.create_publisher(Twist, '/old/input/nav_controller', 10),
+            'manual': client.create_publisher(Twist, '/fresh/input/joy', 10),
+            'safety': client.create_publisher(Twist, '/fresh/input/safety_controller', 10),
+        }
+        deadman = client.create_publisher(Bool, '/patrolbot/manual_active', 10)
+        client.scan_pub = client.create_publisher(LaserScan, '/scan', qos_profile_sensor_data)
+        client.sonar_pub = client.create_publisher(PointCloud2, '/sonar', qos_profile_sensor_data)
+        broadcaster = StaticTransformBroadcaster(client)
+        tf = TransformStamped()
+        tf.header.stamp = client.get_clock().now().to_msg()
+        tf.header.frame_id = 'base_link'
+        tf.child_frame_id = 'laser_frame'
+        tf.transform.rotation.w = 1.
+        broadcaster.sendTransform(tf)
+
+        def wire():
+            with fake._lock:
+                return [(session, line) for session, line in fake.received if line.startswith('DRIVE:')]
+
+        samples = trace['stages']
+        for topic in ('/old/cmd_vel_nav', '/old/cmd_vel_smoothed', '/old/input/navi',
+                      '/old/cmd_vel', '/fresh/cmd_vel_out', '/fresh/cmd_vel'):
+            samples[topic] = []
+
+            def observe(msg, _info, topic=topic):
+                samples[topic].append([time.monotonic(), msg.linear.x, msg.angular.z])
+
+            client.create_subscription(Twist, topic, observe, 100)
+
+        capture = threading.Event()
+        capture_lock = threading.Lock()
+
+        def old_callback(msg, info):
+            with capture_lock:
+                retained = capture.is_set() and msg.linear.x > .01 and not held.is_set()
+                if retained:
+                    trace['retained_callback']['taken'] = time.monotonic()
+                    held.set()
+            if retained:
+                assert release.wait(12.), 'old callback was never released'
+            accepted = handoff.forward(old, msg, info)
+            if retained:
+                trace['retained_callback'].update(accepted=accepted, returned=time.monotonic())
+                handled.set()
+
+        def fresh_callback(msg, info):
+            handoff.forward(fresh, msg, info)
+
+        bridge.create_subscription(Twist, '/old/cmd_vel', old_callback, 10,
+                                   callback_group=bridge._callbacks)
+        bridge.create_subscription(Twist, '/fresh/cmd_vel', fresh_callback, 10,
+                                   callback_group=bridge._callbacks)
+        old_command, new_command = Twist(), Twist()
+        old_command.linear.x = .12
+        new_command.angular.z = -.10
+        inputs = {'producer': old_command}
+        input_lock = threading.Lock()
+
+        def switch(**values):
+            with input_lock:
+                inputs.clear()
+                inputs.update(values)
+            return time.monotonic()
+
+        def tick():
+            CollisionHarness.scan(client)
+            CollisionHarness.sonar(client)
+            with input_lock:
+                for key, command in inputs.items():
+                    publishers[key].publish(command)
+                if 'manual' in inputs:
+                    deadman.publish(Bool(data=True))
+
+        timer = client.create_timer(.03, tick)
+        try:
+            with ExitStack() as stack:
+                start_graph(stack, client, 'old', output)
+                start_graph(stack, client, 'fresh', output)
+                stack.callback(release.set)
+                assert wait_until(lambda: all(p.get_subscription_count() for p in publishers.values()))
+                assert wait_until(lambda: (1, 'DRIVE:0.12:0.0') in wire())
+                for stage in ('/old/cmd_vel_nav', '/old/cmd_vel_smoothed', '/old/input/navi'):
+                    assert any(x > .10 for _, x, _ in samples[stage]), stage
+                capture.set()
+                assert held.wait(2.)
+                before = len(wire())
+                receipt = handoff.close(old)
+                assert receipt is not None
+                assert wait_until(lambda: any(velocity(line) == (0., 0.) for _, line in wire()[before:]))
+                zero = next(i for i, (_, line) in enumerate(wire()) if
+                            i >= before and velocity(line) == (0., 0.))
+                trace['zero_wire_index'] = zero
+                assert not handoff.admit(fresh, None)
+                assert not handoff.admit(fresh, object())
+                assert not handoff.admit(old, receipt)
+                bridge._epoch.require_lidar_seed()
+                assert handoff.admit(fresh, receipt)
+                trace['fresh_admitted_at'] = time.monotonic()
+                assert not bridge._manual_drive_allowed()
+                # A producer frame prepared under the old holder is emitted
+                # late, while the fresh graph has an admitted manual owner.
+                switch(manual=new_command)
+                assert wait_until(lambda: (1, 'DRIVE:0.0:-0.1') in wire()[zero:], timeout=4.)
+                assert bridge._manual_drive_allowed()
+                assert handoff.close(old) is None
+                assert not handoff.admit(old, receipt)
+                delayed_producer = time.monotonic()
+                publishers['producer'].publish(old_command)
+                assert wait_until(lambda: any(t > delayed_producer and x > .01
+                                              for t, x, _ in samples['/old/cmd_vel_nav']))
+                assert wait_until(lambda: any(t > delayed_producer and x > .01
+                                              for t, x, _ in samples['/old/cmd_vel']))
+                trace['late_producer_at'] = delayed_producer
+                # The old input now stays silent. Its real smoother continues
+                # emitting, including after the final bridge callback is released.
+                tail = time.monotonic()
+                release.set()
+                assert handled.wait(2.)
+                assert wait_until(lambda: any(t > tail and x > .01
+                                              for t, x, _ in samples['/old/cmd_vel']))
+                before_safety = len(wire())
+                safety_at = switch(manual=new_command, safety=Twist())
+                assert wait_until(lambda: len([row for row in samples['/fresh/cmd_vel_out']
+                                               if row[0] >= safety_at + .2]) >= 5)
+                assert all(x == z == 0. for t, x, z in samples['/fresh/cmd_vel_out']
+                           if t >= safety_at + .2)
+                assert wait_until(lambda: any(t > safety_at and x == z == 0.
+                                              for t, x, z in samples['/fresh/cmd_vel']))
+                assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in wire()[before_safety:])
+                safety_zero = wire().index((1, 'DRIVE:0.0:0.0'), before_safety)
+                marker = Twist()
+                marker.linear.x = -0.
+                bridge.cmd_vel_callback(marker)
+                assert wait_until(lambda: (1, 'DRIVE:-0.0:0.0') in wire()[zero:])
+                trace['safety_at'] = safety_at
+                trace['safety_wire_index'] = safety_zero
+            post = wire()[zero:]
+            assert fake.connections == 1 and bridge._session_generation == handoff.session
+            assert all(session == 1 and velocity(line)[0] == 0.
+                       and velocity(line)[1] <= 0. for session, line in post), post
+            assert trace['retained_callback']['accepted'] is False
+            assert all(velocity(line) == (0., 0.) for _, line in wire()[safety_zero:])
+            trace['passed'] = True
+        finally:
+            release.set()
+            timer.cancel()
+            trace['wire'] = wire()
+            (output / 'trace.json').write_text(json.dumps(trace, indent=2) + '\n')
+
+
+def test_close_receipt_cannot_admit_work_after_socket_replacement(isolated_handoff):
+    fake, bridge, _client, _executor = isolated_handoff
+    old, fresh = object(), object()
+    handoff = FixtureHandoff(bridge, old)
+    receipt = handoff.close(old)
+    assert receipt is not None
+    assert wait_until(lambda: (1, 'DRIVE:0.0:0.0') in fake.received)
+    fake.drop_connection()
+    assert wait_until(lambda: fake.connections == 2 and bridge._link_connected
+                      and bridge._session_generation != handoff.session)
+    command = Twist()
+    command.linear.x = .08
+    assert not handoff.admit(fresh, receipt)
+    assert not handoff.forward(old, command, None)
+    assert not handoff.forward(fresh, command, None)
+    marker = Twist()
+    marker.linear.x = -0.
+    bridge.cmd_vel_callback(marker)
+    assert wait_until(lambda: (2, 'DRIVE:-0.0:0.0') in fake.received)
+    assert all(velocity(line) == (0., 0.) for session, line in fake.received
+               if session == 2 and line.startswith('DRIVE:'))

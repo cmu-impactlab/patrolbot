@@ -30,22 +30,34 @@ def transition(client, graph, node, change):
     service = client.create_client(ChangeState, f'/{graph}/{node}/change_state')
     state = client.create_client(GetState, f'/{graph}/{node}/get_state')
     try:
-        assert service.wait_for_service(timeout_sec=8.), node
-        request = ChangeState.Request()
-        request.transition.id = change
-        future = service.call_async(request)
-        if wait_until(future.done, timeout=2.):
-            assert future.result().success, (graph, node, change)
-        else:
-            future.cancel()
-        expected = {1: 2, 3: 3, 4: 2, 2: 1}[change]
-        # State readback tolerates a lost lifecycle reply without retrying the mutation.
-        for _ in range(3):
+        assert service.wait_for_service(timeout_sec=8.) and state.wait_for_service(timeout_sec=8.), node
+        prior, expected = {1: (1, 2), 3: (2, 3), 4: (3, 2), 2: (2, 1)}[change]
+
+        def read_state():
             observed = state.call_async(GetState.Request())
             if wait_until(observed.done, timeout=1.):
-                assert observed.result().current_state.id == expected, (graph, node, change)
-                return
+                return observed.result().current_state.id
             observed.cancel()
+            return None
+
+        for _ in range(2):
+            request = ChangeState.Request()
+            request.transition.id = change
+            future = service.call_async(request)
+            if wait_until(future.done, timeout=2.):
+                assert future.result().success, (graph, node, change)
+            else:
+                future.cancel()
+            observations = []
+            for _ in range(3):
+                observed = read_state()
+                if observed == expected:
+                    return
+                if observed is not None:
+                    observations.append(observed)
+            # A request may be lost during discovery. Retry only after
+            # repeated readback confirms the original stable state.
+            assert observations == [prior, prior, prior], (graph, node, change, observations)
         pytest.fail(f'{graph}/{node} did not confirm lifecycle state {expected}')
     finally:
         client.destroy_client(service)

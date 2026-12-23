@@ -1,70 +1,91 @@
 ---
-title: Installation
-description: What you need to run, develop, or document PatrolBot — the Pi and SBC software prerequisites, and how to get access to each machine.
+title: Installation and offline kit
+description: Check out matching robot and dashboard revisions and prepare Python and browser dependencies for offline development.
 ---
 
 # Installation
 
-PatrolBot is a deployed robot, not a package you `pip install`. "Installation" means getting the
-right software onto the SBC and selected Pi runtime (and, optionally, onto your laptop for visualization).
-This page covers prerequisites and access; the build steps are on [Building](building.md) and the
-day-one run-through is on [Quickstart](quickstart.md).
+<a id="what-runs-where"></a>
+<a id="access-to-the-machines"></a>
 
-## What runs where
+Start on a Linux workstation with a clean shell and a new working directory.
+The [first run](quickstart.md) needs neither the robot nor ROS, containers,
+an identity provider or lab credentials. Fetch dependencies once on a connected
+machine, then repeat the install and run offline.
 
-| Machine | Needs |
-|---|---|
-| **Raspberry Pi 5 main driver** | Ubuntu 24.04.4 LTS (`aarch64`), Docker + Compose |
-| **SBC** | C++ toolchain (`g++`, `make`), **ARIA/AriaCoda** at `/usr/local/Aria`, `socat` |
-| **Operator laptop** (optional) | SSH or dashboard client |
+## Select a toolchain
 
-The SBC and main Pi 5 are already provisioned. You generally
-do **not** reinstall the OS or ROS; you build/deploy the PatrolBot packages on top.
+<a id="pi-prerequisites"></a>
+<a id="sbc-prerequisites"></a>
+<a id="documentation-toolchain-this-site"></a>
 
-## Pi prerequisites
-
-```bash
-# ROS 2 Jazzy is assumed already installed. Then the Nav2 + helper packages:
-sudo apt update
-sudo apt install -y \
-  ros-jazzy-nav2-bringup ros-jazzy-nav2-msgs \
-  ros-jazzy-twist-mux ros-jazzy-joy \
-  ros-jazzy-nav2-velocity-smoother \
-  python3-colcon-common-extensions
-```
-
-ARIA (`libAria.so`) is present under `~/ARIA/` on the Pi and is only needed to **build** the legacy
-[`rosaria2`](../packages/rosaria2.md) package — the active stack does not use it at runtime.
-
-## SBC prerequisites
-
-The SBC needs the ARIA SDK installed at `/usr/local/Aria` and a C++ toolchain. The server is built
-with a plain `Makefile` (no ROS, no colcon). See
-[`patrolbot_hw_server`](../packages/patrolbot_hw_server.md).
-
-## Access to the machines
-
-| Machine | SSH address | Notes |
+| Task | Prerequisites | Evidence |
 |---|---|---|
-| Pi 5 | `robot-pi2` / `ubuntu@patrolbot-ros2` | Main Docker driver |
-| SBC | `robot-sbc` / `ros@172.20.87.231` | Hardware server; Pi runtime endpoint is `10.0.0.1:7272` |
-| Pi 5 and operator | management network | SSH and dashboard |
+| Simulated telemetry | Git, Bash, Python 3.12 with venv and pip; dashboard projects require ≥3.11 | [Dashboard CI](https://github.com/cmu-impactlab/patrolbot-dashboard/blob/ed352b20bdab79df5bdc095cc06a5177bf59b201/.github/workflows/ci.yml) tests Python 3.11–3.14 |
+| Browser development | Node 22, npm, Chromium or another modern browser | `frontend/package-lock.json`, `frontend/package.json` |
+| Robot portable review | Python 3.12, Make, g++ with C++11, GNU utilities; patch for overlay review | [Robot CI](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/.github/workflows/robot-tuning-contract.yml) |
+| Native builds | Jazzy and colcon, or a separate Docker builder with Compose and BuildKit; matching ARIA SDK for the SBC binary | [Build profiles](building.md) |
 
-!!! note "Operator access"
-    `docker/docker-compose.yml` sets `LOCALHOST` for every runtime container.
-    See [Remote Operation](../deployment/remote-operation.md).
+## Get the reviewed pair
 
-## Documentation toolchain (this site)
-
-To build or preview this documentation:
+From an empty parent directory, create siblings. These detached checkouts
+let you compare against the [documented revisions](../architecture/overview.md#source-revisions)
+without switching an existing development tree.
 
 ```bash
-pip install -r requirements.txt   # mkdocs-material
-mkdocs serve                      # http://127.0.0.1:8000
-mkdocs build --strict             # static site → ./site
+git clone https://github.com/cmu-impactlab/patrolbot.git patrolbot
+git -C patrolbot switch --detach f0ab9ee72b3a341d11c8343b275c774dd23a0a4d
+git clone https://github.com/cmu-impactlab/patrolbot-dashboard.git patrolbot-dashboard
+git -C patrolbot-dashboard switch --detach ed352b20bdab79df5bdc095cc06a5177bf59b201
 ```
 
-## Next
+Confirm each `git rev-parse HEAD` and inspect `git status --short` before
+installing. Record deviations. Use full sources including maps, shared schemas,
+contracts and lockfiles. If taking snapshots offline, retain Git metadata
+for release tooling. No production `.env`, databases or ROS startup scripts
+belong in this workspace.
 
-- [Building](building.md) — compile the Pi workspace and the SBC server.
-- [Quickstart](quickstart.md) — bring the robot up and drive it.
+## Prepare the offline kit
+
+In `patrolbot-dashboard/`, with package downloads available:
+
+```bash
+python3.12 -m venv server/.venv
+server/.venv/bin/python -m pip wheel --wheel-dir ../wheels \
+  './server[dev]' './mock-robot[dev]' -r ../patrolbot/contracts/requirements-test.txt
+```
+
+For the browser, run in `patrolbot-dashboard/frontend/`:
+
+```bash
+npm ci --cache ../../npm-cache --no-audit --no-fund
+```
+
+Keep the two clean source trees, `wheels/` and `npm-cache/` together. Match
+OS, architecture, Python ABI and Node/npm versions on the offline host.
+Record versions and hashes of the actual kit: development requirements allow
+multiple resolutions. Use a fresh wheel directory per revision; rebuilt local
+projects can share the same package version. Recreate virtual environments
+on the destination rather than copying them.
+
+## Install without a registry
+
+In `patrolbot-dashboard/`, create the venv if absent:
+
+```bash
+python3.12 -m venv server/.venv
+server/.venv/bin/python -m pip install --no-index --find-links ../wheels \
+  'patrolbot-dashboard-server[dev]' 'patrolbot-mock-robot[dev]'
+```
+
+In `patrolbot-dashboard/frontend/`, for browser work:
+
+```bash
+npm ci --offline --cache ../../npm-cache --no-audit --no-fund
+```
+
+<a id="next"></a>
+
+Missing artifact? Refill the kit on the matching connected builder and retry
+in a fresh environment. Use `npm ci` only in a disposable dependency tree.
+Continue to [simulated telemetry](quickstart.md), then [workspace setup](../development/workspace-setup.md).

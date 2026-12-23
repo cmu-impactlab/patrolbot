@@ -1,86 +1,59 @@
 ---
 title: PatrolBot
-description: A two-machine ROS 2 patrol robot. Start here for the system overview, the SBC/Pi split, and where to go next.
+description: Start here to trace PatrolBot from the physical base through ROS 2 to the optional dashboard.
 ---
 
 # PatrolBot
 
-PatrolBot is an autonomous indoor **patrol robot** built on a Pioneer **PatrolBot-SH**
-differential-drive base. It localizes against a known map, plans and follows paths with
-[Nav2](https://docs.nav2.org/), avoids obstacles using a laser scanner, reports rear-sonar
-detections for monitoring, and accepts manual joystick override at any time.
+<a id="what-the-system-does"></a>
 
-The single most important thing to understand before reading anything else: **PatrolBot is
-not one computer.**
+PatrolBot is an indoor mobile robot built on a Pioneer PatrolBot-SH differential-drive base.
+It can estimate its pose on a known map, plan a route to a goal and accept manual drive input.
+An optional dashboard lets an operator see telemetry and request selected operations.
 
-## The two-machine reality
+<a id="the-two-machine-reality"></a>
 
-```mermaid
-flowchart LR
-    subgraph SBC["SBC — robot main PC (10.0.0.1:7272 to Pi)"]
-        direction TB
-        ARIA["patrolbot_server (C++ / ARIA)"]
-        BASE["Pioneer base\n/dev/ttyS0"]
-        LASER["SICK LMS-200\n/dev/ttyS2"]
-        BASE --- ARIA
-        LASER --- ARIA
-    end
+**Start with the [architecture overview](architecture/overview.md).** Two computers share the
+work. The Raspberry Pi runs ROS 2 and requests motion. The onboard computer (SBC) checks
+those requests and talks to the base controller. A goal in the dashboard, a velocity on
+ROS 2 and wheels turning are three different observations.
 
-    subgraph PI["Raspberry Pi 5 — Dockerized ROS 2 Jazzy navigation computer"]
-        direction TB
-        BRIDGE["patrolbot_bridge"]
-        NAV["Nav2 stack\n(AMCL + RPP + collision monitor)"]
-        BASECTRL["mobile base\n(twist_mux + velocity smoother)"]
-        JOY["joystick teleop"]
-        BRIDGE --> NAV
-        NAV --> BASECTRL
-        JOY --> BASECTRL
-        BASECTRL --> BRIDGE
-    end
+## First development session
 
-    ARIA <-->|"TCP :7272\nplain-text protocol"| BRIDGE
+1. Find the [source owners](internals/repository-structure.md) and
+   [hardware components](devices/device-overview.md).
+2. [Install the reviewed pair](getting-started/installation.md) and
+   [run simulated telemetry](getting-started/quickstart.md). No robot or
+   credentials are needed.
+3. [Trace a field across both repositories](development/workspace-setup.md#follow-a-field-across-both-repositories),
+   [build the affected packages](getting-started/building.md) and
+   [choose a test tier](development/testing.md).
+4. Before a release, compare [image and overlay inputs](deployment/docker.md),
+   [host requirements](deployment/robot-deployment.md) and the
+   [rollback set](deployment/updates.md). If a check fails,
+   [debug by boundary](development/debugging.md).
 
-    GAMEPAD["Logitech gamepad\n(USB on the Pi)"] --> JOY
-    OPERATOR["Operator\nSSH / reviewed app bridge"] -.-> NAV
-```
+## Find your starting point
 
-| | **SBC** (main PC) | **Raspberry Pi** |
-|---|---|---|
-| **Role** | Hardware data bridge only | The entire ROS 2 navigation stack |
-| **Talks to** | Pioneer base + SICK laser (serial) | The SBC (TCP), internal loopback DDS, reviewed operator interfaces |
-| **Software** | One C++ ARIA server (`patrolbot_server`) | ROS 2 Jazzy: bridge, Nav2, mobile base |
-| **Runs ROS 2?** | **No** | Yes |
+<a id="where-to-go-next"></a>
 
-The main driver is the **Raspberry Pi 5** (hostname `patrolbot-rpi5`, Ubuntu
-24.04.4 LTS, aarch64). Its Dockerized software stack is running and documented in
-[Docker Deployment](deployment/docker.md).
-
-The SBC reads odometry and laser ranges from the hardware and **streams them over a single
-TCP socket** as plain text. The Pi turns that stream into native ROS 2 messages (`/odom`,
-`/scan`, TF), runs Nav2 on top, and sends the resulting velocity commands back to the SBC.
-There is no shared ROS graph across the two machines — they meet only at the socket. The
-[Communication Architecture](architecture/communication-architecture.md) page documents that
-seam in detail.
-
-## What the system does
-
-1. **Localizes** against a pre-built occupancy map using AMCL and the laser scan.
-2. **Plans** a global path (NavFn) and **follows** it (RPP controller) toward an operator goal.
-3. **Avoids collisions** with a `collision_monitor` stop-box and costmap obstacle layers fed
-   by the laser.
-4. **Reports** sonar, battery, and base diagnostics for monitoring.
-5. **Accepts manual override** from a gamepad at any time; releasing the sticks hands control
-   back to autonomy.
-
-## Where to go next
-
-| If you want to… | Read |
+| Question | Developer guide |
 |---|---|
-| Understand the design at a glance | [Architecture Overview](architecture/overview.md) |
-| Understand how the SBC and Pi talk | [Communication (SBC ↔ Pi)](architecture/communication-architecture.md) |
-| Bring the robot up | [Quickstart](getting-started/quickstart.md) |
-| Understand the Pi 5 runtime | [Docker Deployment](deployment/docker.md) |
-| Look up a node, topic, or parameter | [ROS 2 Reference](ros2/nodes.md) |
-| Understand the sensors and the base | [Devices](devices/device-overview.md) |
-| Diagnose a problem | [Debugging](development/debugging.md) |
-| Understand what the system cannot do | [Limitations](reference/limitations.md) |
+| Which repository owns my change? | [System boundaries and source revisions](architecture/overview.md#source-revisions) |
+| Why are hardware, navigation and command ownership separate? | [Architecture decisions](architecture/decisions.md) |
+| Where are the original specifications? | [Hardware Manuals and Technical References](reference/hardware-manuals.md) |
+| Which defaults survive startup? | [Configuration ownership](reference/configuration.md) |
+| How do I revise a map? | [Paired floor maps](deployment/floor-maps.md) |
+| What produces a range, a pose or a charge indication? | [Hardware architecture](architecture/hardware-architecture.md) |
+| How does a reading get from the SBC to the Pi? | [Communication](architecture/communication-architecture.md) |
+| Which node can request or block motion? | [Software architecture and ROS 2 graph](architecture/software-architecture.md) |
+| Why can containers be running before the robot is ready? | [Execution flow](architecture/execution-flow.md) |
+| How does an operator see the result? | [Data flow and dashboard](architecture/data-flow.md) |
+| What can move the robot or stop a command? | [Motion authorization by state](safety/safety-chain.md#command-by-state) |
+| What changes after a failed map switch or undock? | [Execution traces](internals/state-machines.md) |
+| What survives a dashboard reconnect? | [Sessions, commands and recording](deployment/remote-operation.md) |
+
+Use [engineering history](changelog.md) for past findings and superseded
+plans. Verify installed hardware and software separately before using an
+operating procedure. When changing a subsystem, follow the
+[documentation update map](contributing/documentation-standards.md#change-map).

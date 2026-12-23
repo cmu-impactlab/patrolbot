@@ -1,139 +1,117 @@
 ---
 title: Hardware Architecture
-description: PatrolBot's two physical compute units (SBC and Raspberry Pi), what sensors and actuators are wired to each, and the serial/USB/network links between them.
+description: The PatrolBot drive base, embedded controller, ARIA device paths and charger, with manufacturer specifications separated from project evidence.
 ---
 
-# Hardware Architecture
+# Hardware architecture
 
-PatrolBot has **two compute units** and a set of peripherals split deliberately between them.
-This page documents the physical topology: what is plugged into what, on which port, at which
-rate. The logical/software view is in [Software Architecture](software-architecture.md); the
-protocol on the wire between the machines is in
-[Communication Architecture](communication-architecture.md).
+<a id="the-pioneer-patrolbot-sh-base"></a>
 
-!!! info "SBC live verification"
-    On 2026-07-15 the two system units (`patrolbot-wired-ip` and `socat-boot`)
-    plus the user `patrolbot-server` unit were enabled and active. TCP `:7272`
-    was listening and the server emitted a live `ODOM|LASER` stream. Source-level
-    watchdog and diagnostics behavior was also checked against `patrolbot_server.cpp`.
+The Pioneer PatrolBot-SH is a differential-drive base. Driving both wheels together
+translates the robot; different wheel speeds turn it. Three processors matter when
+tracing that motion: the **microcontroller** runs the motor control loop, the **SBC**
+owns access to it, and the **Pi** decides what motion to request.
 
 ## Hardware topology
 
+<a id="ownership-what-is-attached-to-which-machine"></a>
+<a id="the-sick-lms-200-laser"></a>
+<a id="the-two-compute-units"></a>
+<a id="sbc-main-pc"></a>
+<a id="raspberry-pi"></a>
+
 ```mermaid
 flowchart TB
-    subgraph CHASSIS["Pioneer PatrolBot-SH chassis"]
-        BASEMCU["Base microcontroller\n(differential drive, encoders)"]
-        SONAR["4 rear sonar sensors"]
-        LMS["SICK LMS-200 laser\n(mounted flipped)"]
-        BATT["Battery pack"]
-    end
-
-    subgraph SBCBOX["SBC — robot main PC (10.0.0.1 to Pi)"]
-        TTYS0["/dev/ttyS0 @ 9600 baud"]
-        TTYS2["/dev/ttyS2 @ 38400 baud"]
-        ARIA["ARIA / patrolbot_server"]
-        TTYS0 --> ARIA
-        TTYS2 --> ARIA
-    end
-
-    subgraph PIBOX["Raspberry Pi (Ubuntu, ROS 2 Jazzy)"]
-        ETH["Ethernet / Wi-Fi"]
-        USB["USB"]
-        ROS["ROS 2 stack"]
-        USB --> ROS
-        ETH --> ROS
-    end
-
-    GAMEPAD["Logitech gamepad\n(Xinput mode)"]
-
-    BASEMCU -- "serial" --> TTYS0
-    SONAR -- "base bus" --> BASEMCU
-    BATT -- "base bus" --> BASEMCU
-    LMS -- "RS-232/422" --> TTYS2
-    SBCBOX <== "TCP :7272 (LAN)" ==> PIBOX
-    GAMEPAD -- "USB" --> USB
+    Pad["USB gamepad receiver"] --> Pi["Raspberry Pi 5"]
+    Pi <-->|network · TCP 7272| SBC["Onboard computer · ARIA"]
+    Laser["Front laser · SICK LMS-200"] -->|serial readings| SBC
+    SBC <-->|local relay to serial port| MCU["Base microcontroller · µARCS"]
+    MCU -->|motor control| Wheels["Left and right drive wheels"]
+    Wheels -->|encoders| MCU
+    Sensors["Rear sonar and bumper switches"] --> MCU
+    Gyro["Analog gyro · vendor design"] -.-> MCU
+    Stop["Emergency stop"] -->|status| MCU
+    Dock["Dock plates"] --> Charger["Onboard charging system"]
+    Charger --> Pack["Battery pack"]
+    Charger <-->|command and state| MCU
+    Pack -->|voltage| MCU
 ```
 
-## Ownership: what is attached to which machine
+This is a functional view, not a wiring diagram. In particular, the E-stop arrow
+shows reported state, not the electrical isolation circuit. The dashed gyro path
+depends on the fitted hardware and firmware settings.
 
-The guiding principle: **heavy sensing and the base live on the SBC; compute lives on the Pi.**
+## From the wheels to ARIA
 
-| Peripheral | Physically attached to | Port / link | Rate | Reaches ROS via |
-|---|---|---|---|---|
-| Pioneer base (drive + encoders) | **SBC** | `/dev/ttyS0` @ 9600 (through a boot-time `socat` → TCP:7000 shim) | 20 Hz odom | bridge → `/odom`, TF `odom→base_link` |
-| SICK LMS-200 laser | **SBC** | `/dev/ttyS2` @ 38400 | ~20 Hz | bridge → `/scan` |
-| Sonar (4 rear sensors) | **SBC** (via base) | base bus, read by ARIA | ~4–5 Hz | bridge → `/sonar` |
-| Battery / charge state | **SBC** (via base) | base bus, read by ARIA | ~4–5 Hz | bridge → `/battery` |
-| Base flags / faults / stall | **SBC** (via base) | base bus, read by ARIA | ~4–5 Hz | bridge → `/diagnostics` |
-| Logitech gamepad | **Pi** | USB | event-driven | `joy_node` → `/joy` |
-| PTZ VCC4 camera | (in `patrolbot-sh.p`) | — | — | **Not integrated** (config-only) |
+The [manufacturer guide, Ch. 9, pp. 57–60](../reference/hardware-manuals.md#guide)
+describes the controller packets. **µARCS** is the embedded firmware.
+It drives the motors, reads wheel encoders,
+samples sonar and reports state in server information packets (SIPs). It can combine
+wheel and gyroscope readings to estimate position and heading. That estimate is
+relative to a local origin; it cannot place the robot in a building by itself.
 
-Key consequence: **the Pi never talks to the laser or the base directly.** It receives all
-sensor data over the single TCP stream from the SBC and emits all motion as `DRIVE` commands
-back to the SBC. The only peripheral wired to the Pi is the gamepad.
+**ARIA** is the C++ library used by `patrolbot_server` on the SBC. `ArRobotConnector`
+reaches the controller through a local serial relay. `ArLaserConnector` handles
+the laser separately. Losing scanner data is therefore possible while the controller
+is still reporting. The server reads ARIA pose and velocity, converts millimetres and
+degrees to metres and radians, and sends them over the [Pi link](communication-architecture.md).
+The Pi does not parse µARCS packets.
 
-## The Pioneer PatrolBot-SH base
+In the reverse direction, the server checks a requested velocity before calling
+ARIA's translation and rotation setters. It checks directional bumper contact as
+well as motor, laser, dock and fault state. A ROS stop request, a software motor
+disable and the physical emergency stop are different mechanisms.
 
-A differential-drive research platform configured by the ARIA parameter file `patrolbot-sh.p`:
+## What is known about this base?
 
-- **Footprint:** modeled in Nav2 as an octagon from `RobotLength 510 mm`, `RobotWidth 425 mm`, and
-  the 0.29 m swing radius.
-- **Drive:** two driven wheels + casters, controlled by the base microcontroller.
-  RPP cruises at **0.22 m/s** and the Nav2 smoother caps autonomous output at
-  **0.26 m/s** for indoor patrol.
-- **Sonar:** the base physically carries **4 rear-facing sonar sensors** (ARIA param file
-  `patrolbot-sh.p` defines a generic 16-unit ring, but 12 positions are unpopulated and always
-  report max-range 5000 mm — those are filtered out in `patrolbot_server.cpp` so `/sonar` carries
-  only real detections). ARIA reports each valid return in robot-frame coordinates; the bridge
-  republishes them as a `/sonar` point cloud in `base_link`.
-- **Sensing for safety:** stall and fault flags from the base feed `/diagnostics`. Note that the
-  bumper bit-fields are reported **raw, for reference only** — on this PatrolBot-SH a reserved bit
-  reads high even when idle, so bumpers do not drive the alarm level (only fault flags and motor
-  stalls do). See [Devices → Controllers](../devices/controllers.md).
+Manufacturer specifications describe a third-generation product. A parameter file
+describes how software models a robot. A recorded reading describes one session.
+Use the right one for the question:
 
-Full device pages: [Actuators](../devices/actuators.md) (base drive),
-[Sensors](../devices/sensors.md) (laser, sonar, battery).
+| Item | Manufacturer design | Project evidence and consequence |
+|---|---|---|
+| Chassis | Two driven wheels, four casters; 589 × 483 mm body length × width. Maximum translation 1.8 m/s and rotation 300°/s. | `ros2_ws/src/patrolbot-launch/patrolbot-sh.p` lists 510 × 425 mm and different velocity fields. Neither source establishes today's swept footprint or permitted speed. Use the configured costmaps and [drive checks](software-architecture.md#the-cmd_vel-arbitration-chain) when reading code. |
+| Encoder and gyro | One quadrature encoder per drive wheel; optional controller-side fusion of analog gyro data. | A 2026-08-11 observation recorded `HasGyro=0`, `GyroType=2`. The report interpreted the latter as controller fusion and the former as a derived flag. This neither proves gyro absence nor supplies a separate ROS IMU stream. Current calibration is unknown. |
+| Front laser | A forward range finder measures a plane, not the entire volume in front of the base. | The project targets a SICK LMS-200. ROS accounts for the inverted scan with a [static transform](software-architecture.md#the-tf-tree). The transform is a configured mounting assumption. |
+| Rear sonar | Four rear units in the guide. | The generic profile defines 16 slots. In the **2026-07-29** capture recorded in `undock_profile.conf`, only indices **11, 12 and 13** updated. The file notes a rear-right coverage gap. Reporting indices do not establish the number installed or working now. |
+| Bumpers | Contact switches provide discrete indications. | The same capture underlies the front and rear masks. A docked robot need not keep a front switch pressed. An open switch alone cannot establish clearance. |
 
-## The SICK LMS-200 laser
+## Battery and charging
 
-- **Attached to the SBC** on `/dev/ttyS2` at 38400 baud, read by ARIA's `ArLaserConnector`.
-- The bridge publishes the scan as `/scan` with a **180° forward** field of view
-  (`angle_min = -π/2`, `angle_max = +π/2`), `range_min` 0.25 m, `range_max` 8.0 m.
-- **Mounting:** the SICK is mounted **flipped** (`LaserFlipped=true` in `patrolbot-sh.p`), and
-  ARIA returns its readings in flipped order, so the scan arrives mirrored left↔right. The fix is
-  a static transform that **rolls `laser_frame` 180° about the forward axis** (`roll = π`),
-  re-correcting left/right while keeping front as front.
+<a id="network-and-power"></a>
 
-!!! tip "Laser orientation confirmed 2026-06-29"
-    Live TF from the Pi: `base_link → laser_frame` at `x=0.037, z=0.2`, quaternion `(x≈1, y=0, z=0, w≈0)` — that is **`roll = π`**, confirmed. Older notes claiming `yaw = π` were wrong. `LaserFlipped=true` in `patrolbot-sh.p` is consistent: the flip corrects ARIA's mirrored scan order, and the roll corrects the spatial orientation. See [Devices → Sensors](../devices/sensors.md#sick-lms-200-laser).
+The [guide, §6.3, pp. 26–27](../reference/hardware-manuals.md#guide)
+describes two 12 V sealed lead-acid batteries in series. The specification
+sheet lists a nominal 24 V, 20 Ah pack. Those ratings do not measure remaining capacity.
+At the dock, plates supply the onboard charger and an electromagnet maintains engagement.
+µARCS reports charge state on supporting firmware. The SBC combines charge and voltage
+evidence over time; the Pi receives battery and dock state separately.
 
-## The two compute units
+Three operations are easy to confuse:
 
-### SBC (main PC)
+- **Release charging** can send µARCS command 68 with argument zero. The standalone
+  request keeps the motors disabled. It does not move the robot away.
+- **Undock** reserves motion for a guarded departure. The SBC owns separation,
+  including rear sensing and displacement checks. The managed path then hands the
+  turn to the Pi; controller-initiated departure uses an SBC turn. Managed departure
+  does not require an AMCL refresh.
+- **Dock automatically** would require an active docking server. The project
+  supplies a plugin and parameters, but the standard navigation launch omits that
+  server. A pose near the dock does not confirm charging.
 
-The robot's original onboard PC. It is the **only** machine that can run ARIA and the only one
-wired to the base and laser. It runs no ROS 2 — just the `socat` serial shim and the
-`patrolbot_server` C++ binary. The Pi connects over the dedicated Ethernet endpoint
-**10.0.0.1:7272**; SSH access may also exist on the lab LAN at **172.20.87.231**.
-Details: [`patrolbot_hw_server`](../packages/patrolbot_hw_server.md).
+## Sources and verification limits
 
-### Raspberry Pi
+- [Research PatrolBot 3rd Generation User's Guide](../reference/hardware-manuals.md#guide), Rev. A,
+  24 January 2012, printed pp. 26–27 (power and dock), 32 (sonar), 53–54
+  (specifications), 57–59 (ARIA and SIPs), 67–70 (motion and contact),
+  72–73 (gyro) and 75 (charging). The guide is a separate manufacturer document.
+- [Autonomous Research PatrolBot, PTLB Rev. A](../reference/hardware-manuals.md#ptlb),
+  *Operation* and *Power*. Product options are not an inventory of this installation.
+- [Robot sources](overview.md#source-revisions): `hardware/patrolbot_hw_server/`
+  contains `patrolbot_server.cpp`, `protocol.cpp`, `undock.cpp` and `undock_profile.conf`.
+  Compare `ros2_ws/src/patrolbot_navigation/config/nav2_params.yaml` with
+  `ros2_ws/src/patrolbot_navigation/launch/patrolbot_navigation_launch.py` for configured
+  versus launched capabilities.
 
-The main driver is a Raspberry Pi 5 (`robot-pi2`, hostname `patrolbot-rpi5`,
-Ubuntu 24.04.4 LTS, aarch64) running the Dockerized ROS 2 Jazzy stack. Its runtime
-constraints explain several conservative software choices:
-
-- **`ulimit -n = 1024`** — forces Nav2 composition into one container (see
-  [Software Architecture](software-architecture.md#the-composed-nav2_container-and-why-composition-is-mandatory)).
-- **Limited RAM** — forces single-threaded map decode (`MAGICK_THREAD_LIMIT=1`,
-  `OMP_NUM_THREADS=1`) and motivates keeping the global costmap coarser than the static map.
-
-## Network and power
-
-- **SBC ↔ Pi:** dedicated Ethernet (`10.0.0.1` ↔ `10.0.0.2`), TCP only.
-  ROS 2 DDS discovery is local to the Pi under the Compose `LOCALHOST` policy (see
-  [Remote Operation](../deployment/remote-operation.md)).
-- **Gamepad:** USB on the Pi, in **Xinput** mode (the X/D switch must be on X).
-- **Power:** the base battery powers the chassis and onboard electronics. A **physical SBC reboot
-  resets wheel odometry to zero** — localization must remain invalid until the operator supplies
-  a fresh pose through an authorized interface.
+Installed firmware revision, serial settings, power wiring, sensor alignment and
+physical stopping performance require current hardware evidence.

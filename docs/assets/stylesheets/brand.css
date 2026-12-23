@@ -56,3 +56,43 @@
     height: 1.35rem;
   }
 }
+
+/* Leave the title, drawer and search room on narrow screens. The full
+   lab mark is also available in the navigation drawer. */
+@media screen and (max-width: 30em) {
+  .md-header__button.md-logo {
+    display: none;
+  }
+}
+
+/* On phones, swipe across labels at reading size; tap for a fitted view. */
+@media screen and (max-width: 44.984375em) {
+  .md-typeset .mermaid {
+    overflow-x: auto;
+  }
+
+  .md-typeset .mermaid > svg {
+    width: 60rem;
+  }
+}
+
+.mz-svg {
+  background: var(--md-default-bg-color);
+}
+
+/* Preserve the command name when scrolling across the motion matrix. */
+.md-typeset__scrollwrap table:not([class]):has(th:nth-child(8)) {
+  overflow: visible;
+}
+
+.md-typeset table:not([class]):has(th:nth-child(8)) :is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  background: var(--md-default-bg-color);
+  border-right: 1px solid var(--md-typeset-table-color);
+}
+
+/* Old section links should land below the fixed site header. */
+.md-typeset a[id]:empty {
+  scroll-margin-top: 3.5rem;
+}

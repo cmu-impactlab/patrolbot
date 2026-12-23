@@ -1,43 +1,56 @@
 ---
 title: Glossary
-description: ROS 2, Nav2, and robotics terms a new PatrolBot contributor might not know — plus the project-specific terms (SBC, the bridge, Pi 5 Docker runtime, the AUX line).
+description: Definitions of PatrolBot hardware, deployment, motion control, ROS 2, and Nav2 terms.
 ---
 
-# Glossary
+# Glossary { #glossary }
 
 Terms used throughout this documentation. Project-specific terms are marked **(PatrolBot)**.
 
-## Project-specific
+## Project-specific { #project-specific }
 
 **SBC** **(PatrolBot)**
-: The robot's "main PC". Owns the hardware (base + laser) and runs the ARIA
-  `patrolbot_server` on the dedicated Pi link at `10.0.0.1:7272`. **Runs no ROS 2.**
-  It may also be reachable for SSH on the lab LAN as `172.20.87.231`.
+: The single-board computer that owns base and laser access and runs the ARIA
+  `patrolbot_server`. See [hardware architecture](architecture/hardware-architecture.md).
 
 **Pi** **(PatrolBot)**
-: The Raspberry Pi running the entire ROS 2 Jazzy navigation stack. The main
-  driver is the Pi 5 (`robot-pi2`, hostname `patrolbot-rpi5`). Home is `/home/ubuntu`.
+: The Raspberry Pi running the ROS 2 Jazzy stack. See
+  [Pi deployment](deployment/robot-deployment.md#raspberry-pi).
 
 **The bridge** **(PatrolBot)**
 : `patrolbot_bridge` / `bridge_node` — the Pi node that translates the SBC's TCP text stream into
   ROS 2 topics + TF and forwards `/cmd_vel` back as `DRIVE` commands.
 
+**Web bridge** **(PatrolBot)**
+: The optional `patrolbot_web_bridge` connects ROS on the Pi to a
+  [dashboard robot session](deployment/remote-operation.md#sessions-and-telemetry).
+  It is not the client of the SBC socket.
+
+**Motion owner** **(PatrolBot)**
+: The component responsible for an accepted or unresolved operation.
+  See [motion authorization](safety/safety-chain.md) for the distinction
+  between a command, motor enable and observed motion.
+
+**Odometry origin** **(PatrolBot)**
+: The local coordinate reference identified by `ODOM_EPOCH`. A new TCP
+  session need not mean a new origin. See [pose recovery](internals/state-machines.md#amcl-and-origin-recovery).
+
 **SBC-Pi TCP link** **(PatrolBot)**
-: The single TCP socket (SBC `:7272`) where the two machines meet. They share no ROS graph.
+: The single-client TCP connection carrying commands to the SBC and telemetry to
+  the Pi bridge. See [communication architecture](architecture/communication-architecture.md).
 
 **`AUX` line** **(PatrolBot)**
-: The lower-rate (~5 Hz) telemetry line carrying sonar, battery, and base flags — separate from and
-  independent of the `ODOM|LASER` navigation line.
+: Auxiliary telemetry scheduled every second server iteration. See [timing](architecture/communication-architecture.md).
 
 **Docker deployment** **(PatrolBot)**
-: The main Raspberry Pi 5 runtime under `docker/`. It builds one image and runs
-  the three active services with Docker Compose.
+: The Pi runtime uses Docker Compose for bringup, bridge, navigation, and the
+  optional web bridge. See [Docker deployment](deployment/docker.md).
 
-**Self-occlusion filter** **(PatrolBot)**
-: The bridge rule that forces laser returns < 0.25 m to `+inf`, preventing the laser grazing the
-  robot's own body from painting a phantom obstacle inside the footprint.
+**Laser range filter** **(PatrolBot)**
+: The bridge marks nonfinite and sub-0.10 m returns as infinity on `/scan`.
+  This does not establish near-field coverage.
 
-## ROS 2
+## ROS 2 { #ros-2 }
 
 **ROS 2 / Jazzy**
 : Robot Operating System 2; "Jazzy Jalisco" is the distribution PatrolBot's Pi runs.
@@ -49,7 +62,7 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
 : A named, typed, many-to-many message stream (e.g. `/scan`). Publishers write; subscribers read.
 
 **Service**
-: A synchronous request/response call (e.g. `change_state`).
+: A request/response interface (e.g. `change_state`).
 
 **Action**
 : A long-running, cancelable, goal-oriented call with feedback (e.g. `navigate_to_pose`).
@@ -69,15 +82,15 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
 : The middleware ROS 2 uses for discovery and transport. FastDDS is the default implementation here.
 
 **`ROS_DOMAIN_ID`**
-: An integer that isolates ROS 2 graphs on a network; PatrolBot uses `0`.
+: An integer used to partition ROS 2 discovery. See
+  [remote observation](deployment/remote-operation.md#supported-observation-path).
 
 **Lifecycle (managed) node**
 : A node with explicit states (`Unconfigured → Inactive → Active → Finalized`) driven by a lifecycle
   manager. Most Nav2 nodes are lifecycle nodes.
 
 **Composition / composable node / component container**
-: Running multiple nodes in one process to save resources and enable intra-process (zero-copy)
-  message passing. PatrolBot composes all Nav2 nodes into `nav2_container`.
+: Running multiple nodes in one process to save resources and permit intra-process message passing. PatrolBot composes all Nav2 nodes into `nav2_container`.
 
 **Bond / `bond_timeout`**
 : A heartbeat between a lifecycle manager and its nodes. PatrolBot sets `bond_timeout: 0.0` so slow
@@ -89,7 +102,7 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
 **ament**
 : The ROS 2 build system / package format (`ament_python`, `ament_cmake`) and its linters.
 
-## Nav2 and navigation
+## Nav2 and navigation { #nav2-and-navigation }
 
 **Nav2**
 : The ROS 2 Navigation stack — localization, planning, control, recovery.
@@ -103,26 +116,28 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
   rolling window for immediate obstacle avoidance.
 
 **DWB**
-: Dynamic Window Approach (B-variant) — the Nav2 local controller PatrolBot previously used.
-  Replaced by RPP on 2026-06-29.
+: Earlier Nav2 controller, superseded by Regulated Pure Pursuit in the reviewed profile.
 
 **RPP (Regulated Pure Pursuit)**
 : The Nav2 local controller PatrolBot currently uses
   (`nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController`). Follows a lookahead
-  point on the global plan; `desired_linear_vel: 0.22 m/s` (capped to 0.26 m/s hardware max).
+  point on the global plan. The supplied profile requests 0.22 m/s, with a
+  separate Nav2 smoother limit of 0.26 m/s.
 
 **NavFn**
 : The global planner PatrolBot uses (`GridBased`) — computes a path over the global costmap.
 
 **collision_monitor**
-: A Nav2 safety node that gates velocity using polygon zones (PatrolBot's 0.6×0.6 m "stop box").
+: A Nav2 node that gates velocity through configured obstacle zones. See
+  [arbitration and obstacle handling](safety/safety-chain.md#arbitration-and-obstacle-handling).
 
 **Velocity smoother**
-: A node that limits acceleration/jerk on velocity commands. PatrolBot has two (one in Nav2, one in
+: A node that limits velocity and the rate of velocity change. PatrolBot has two (one in Nav2, one in
   the mobile base).
 
 **twist_mux**
-: A multiplexer that selects among multiple velocity sources by priority (joystick > navigation).
+: A multiplexer that selects among active velocity sources by priority. See
+  [mux inputs](safety/safety-chain.md#arbitration-and-obstacle-handling).
 
 **Behavior tree (`bt_navigator`)**
 : The XML-defined logic that orchestrates planning, control, and recovery for a navigation goal.
@@ -130,7 +145,7 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
 **Occupancy grid / map**
 : A 2-D grid marking free / occupied / unknown cells, with a resolution in meters per pixel (m/px).
 
-## Hardware
+## Hardware { #hardware }
 
 **Pioneer PatrolBot-SH**
 : The differential-drive mobile base. Modeled in Nav2 as an octagonal footprint derived from the
@@ -143,18 +158,23 @@ Terms used throughout this documentation. Project-specific terms are marked **(P
 : The planar laser scanner; on PatrolBot it gives a 180° forward scan, mounted flipped.
 
 **Sonar ring**
-: The robot physically has 4 rear sonar sensors. The ARIA parameter file defines a generic
-  16-position ring, but the 12 unpopulated positions are filtered out; `/sonar` publishes only real
-  detections.
+: The ARIA profile has 16 positions. [Rear acquisition](devices/sensors.md#sonar)
+  depends on the commissioned channel mapping and actual sensor coverage.
 
 **Differential drive**
 : A two-driven-wheel base that steers by varying wheel speeds (linear `x` + angular `z` only).
 
 **socat**
-: A relay utility; here it bridges the base's serial port `/dev/ttyS0` to `TCP:7000` on the SBC.
+: A relay utility used between the base serial interface and the local ARIA
+  server on the SBC. See [SBC services](deployment/robot-deployment.md#sbc-services).
 
-**Deadman / interlock**
-: A button that must be held for motion (PatrolBot's joystick uses RB) — a safety device.
+**Deadman**
+: The hold-to-drive input for ordinary gamepad motion. PatrolBot uses RB.
+  See [gamepad controls](devices/interfaces.md#controls).
 
-**Linger (`loginctl enable-linger`)**
+**Interlock**
+: A condition the control system requires before permitting an operation.
+  See [command by state](safety/safety-chain.md#command-by-state).
+
+**Linger**
 : systemd setting that lets a user's services run at boot without an interactive login.

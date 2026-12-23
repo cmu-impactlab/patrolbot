@@ -1,47 +1,41 @@
 ---
-title: Changelog
-description: CalVer release history for the PatrolBot system and its documentation.
+title: Changelog and engineering history
+description: Historical documentation corrections and engineering reports, with links to current implementation and release evidence.
 ---
 
 # Changelog
 
-PatrolBot uses [CalVer](https://calver.org/) in `YYYY.MM` form. A second release cut in the same
-month takes an incrementing suffix — `2026.08.1`, `2026.08.2`.
-
-Entries describe what changed **in the system**. They are not a work log: an entry appears when
-behavior, configuration, or documented fact changes, not when work starts.
-
-ROS package versions in `package.xml` follow their own upstream expectations and are not
-governed by this scheme.
+This is a historical index. For current behavior start at the
+[reviewed revisions](architecture/overview.md#source-revisions) and
+[architecture decisions](architecture/decisions.md). For an installation,
+compare the [release evidence](contributing/release-process.md). A report
+date or calendar version does not identify a running image.
 
 ## 2026.08
 
-**Documentation**
+The August documentation introduced safety, operations, maintenance,
+troubleshooting and reference pages. It corrected three common misreadings:
 
-- Documentation is now written against a defined standard — Diátaxis page structure,
-  REP-conformant units and frame names, and RFC 2119 keywords for load-bearing values. See
-  [Documentation Standards](contributing/documentation-standards.md).
-- Added [Safety Chain](safety/safety-chain.md), documenting every layer between a velocity
-  command and the motors.
-- Added [Running the Robot](operations/running-the-robot.md),
-  [Troubleshooting](troubleshooting/symptoms.md), and [Maintenance](maintenance/upkeep.md).
-- Added reference pages for [Configuration](reference/configuration.md),
-  the [Wire Protocol](reference/wire-protocol.md), and [Limitations](reference/limitations.md).
-- Removed the status-tracking page that mirrored internal audit records. The site now describes
-  the deployed system only.
+- Rear sonar can stop a filtered automatic command. It does not add obstacles
+  to the global plan. The ROS bumper option does not switch off SBC checks.
+- The automatic and final smoothers are different stages. See
+  [motion arbitration](safety/safety-chain.md#arbitration-and-obstacle-handling)
+  for the paths that traverse them and the limits that apply.
+- The backup directory and checksum files previously described could not be
+  assumed to exist. [Verify the recovery set](deployment/updates.md) directly.
 
-**Corrections to previously documented facts**
+## Engineering reports
 
-- Sonar was documented as feeding visualization only. It is the observation source for the
-  collision monitor's `rear_velocity_stop` polygon at `min_points: 1`, so a single echo halts
-  reverse motion. It remains absent from the costmaps, so Nav2 never plans around it.
-- The two velocity smoothers were documented as one. Nav2 is capped at 0.26 m/s upstream;
-  everything, including the joystick, is capped at 0.30 m/s and 0.7 rad/s downstream of the
-  mux. Nav2's configured 1.0 rad/s is never reached.
-- The Pi backup location is `/home/ubuntu/backups/`. The previously documented
-  `/home/ubuntu/patrolbot-backups/` does not exist, and there are no `SHA256SUMS` files to
-  verify against.
-- `bumper_enforcement_enabled` is `False` on the deployed robot, so bumper contact does not stop
-  it. This was previously implied to be active.
+These are dated observations or superseded plans, not additional releases.
 
-<!-- SPDX-License-Identifier: Apache-2.0 -->
+| Record | Why it matters |
+|---|---|
+| [Pi layout](deployment/pi-home-layout.md) | Separating diagnostics from bind mounts and rollback data |
+| [October 2026 tuning design](tuning-code-readiness.md) | Earlier mutation design versus the current read-only contract |
+| [2026-10-27 controller recovery](operations/controller-undocking.md#fault-recovery-follow-up-2026-10-27-not-deployed) | Why clearance affects recovery |
+| [2026-11-20 paired review](review-main-only-2026-11-20.md) | Departure handoff and Stop ordering |
+| [2026-11-20 CI repair](ci-first-tranche-2026-11-20.md) | Test discovery and isolated image inputs |
+| [2026-11-21 dependency cleanup](bloat-audit-2026-11-21.md) | Unused files versus active channels |
+| [2026-11-22 V1 acceptance plan](operations/v1-deployment-acceptance-20261122.md) | Limits of earlier localization and release evidence |
+
+For new entries follow the [history policy](contributing/documentation-standards.md#versioning-and-history).

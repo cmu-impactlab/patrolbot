@@ -43,33 +43,29 @@ flowchart TB
 
 - **`patrolbot_hw_server`** (SBC) is the data source. It speaks ARIA to the hardware and a text
   protocol to the Pi.
-- **`patrolbot_bridge`** (Pi) is the translator — the only package that knows the SBC exists.
+- **`patrolbot_bridge`** (Pi) translates between the hardware socket and ROS.
 - **`patrolbot_interfaces`** (Pi) defines the typed hardware and dock contracts.
 - **`patrolbot_dock_manager`** (Pi) owns fail-closed dock pose and undock orchestration without
   publishing velocity.
-- **`patrolbot_docking_plugins`** (Pi) is built for a future reviewed Nav2 docking integration but
-  has no active generic docking server.
+- **`patrolbot_docking_plugins`** (Pi) is built but has no active generic docking server.
 - **`patrolbot_navigation`** (Pi) is the autonomy — Nav2, the maps, the joystick, the laser TF.
 - **`patrolbot-launch`** (Pi) is the base controller — velocity arbitration and smoothing between
   the bridge and the autonomy.
-- **`rosaria2`** (Pi) is the road not taken — the original direct-to-hardware driver, replaced by
-  the SBC server + bridge split, kept only as a documented fallback.
+- **`rosaria2`** (Pi) is the legacy direct driver. It conflicts with the current bridge.
 
 ## A note on build artifacts
 
-Two facts about this workspace routinely surprise people:
-
-1. **`patrolbot-launch` runs by package name.** The Pi 5 container launches
-   `ros2 launch patrolbot-launch bringup.xml`; old notes about `build_backup/` are stale. The main
-   Pi 5 runtime comes from the immutable Docker image, so source changes require a rebuild/redeploy.
-2. **All package source belongs to this monorepo.** Deployed package trees must not
-   retain historical nested `.git` directories.
+Rebuild image-installed code, launch files and interfaces when they
+change. Check [configuration ownership](../reference/configuration.md)
+before rebuilding for a parameter edit: Compose passes `bridge_params.yaml`
+from a read-only host mount at startup. A new image alone cannot update that
+file. The optional web bridge belongs to the [dashboard repository](../internals/repository-structure.md).
 
 ## Per-package conventions
 
-Each package page documents: **purpose**, **deployment machine**, **dependencies**, **public
-interfaces** (topics/services/actions), **internal architecture**, and **example usage**. The
-ROS-interface tables there cross-reference the [ROS 2 reference](../ros2/nodes.md).
+Use the package pages to find code and responsibility boundaries. Follow the
+[launch map](../ros2/launch-system.md) for process selection and the
+[ROS 2 reference](../ros2/nodes.md) for resolved interfaces.
 
 ## Metadata caveat
 

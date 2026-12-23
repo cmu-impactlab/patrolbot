@@ -1,123 +1,53 @@
 ---
-title: Network Setup
-description: PatrolBot's dedicated SBC link and Pi-local ROS 2 discovery.
+title: Network setup
+description: Check the hardware link, local ROS discovery and dashboard connections without competing for the controller.
 ---
 
-# Network Setup
+# Network setup
 
-PatrolBot has two distinct networking layers, and conflating them is the source of most "I can't
-see the robot" confusion:
+<a id="the-sbc-pi-link"></a>
 
-1. **SBC ↔ Pi:** a dedicated Ethernet link (`10.0.0.1/24` SBC,
-   `10.0.0.2/24` Pi) carrying a single TCP socket on port 7272.
-2. **ROS 2 DDS:** One Compose setting keeps Fast DDS discovery on the Pi.
+Trace each path independently. The addresses below are project defaults
+or layout examples; verify the site's assignments before configuring hosts.
 
 ```mermaid
 flowchart LR
-    subgraph WIRED["Dedicated robot link"]
-        SBC["SBC 10.0.0.1"]
-        PI["Pi 10.0.0.2"]
-        SBC <-->|"TCP :7272"| PI
-    end
-    subgraph PIHOST["Pi host namespace"]
-        ROS["ROS 2 containers\nLOCALHOST discovery"]
-        PI <-->|"host-network DDS"| ROS
-    end
-    OP["Operator"] -->|"SSH or dashboard"| PI
+    MCU["Base controller"] --- Relay["Serial relay"]
+    SBC["SBC server"] -->|"local TCP 7000"| Relay
+    Bridge["Pi hardware bridge"] -->|"dedicated TCP 7272"| SBC
+    Bridge <-->|"host-local DDS"| Graph["Pi ROS roles"]
+    Graph <-->|"DDS"| Web["Pi web bridge"]
+    Web -->|"WSS /ws/robot"| Proxy["Dashboard proxy"]
+    UI["Browser"] -->|"HTTPS and WSS /ws/ui"| Proxy
+    Proxy -->|"backend :8000"| Server["Server"]
 ```
 
-## The SBC ↔ Pi link
+## Configure by boundary
 
-| Property | Value |
-|---|---|
-| Transport | TCP |
-| SBC endpoint | `10.0.0.1:7272` (server) |
-| Pi role | client (the bridge) |
-| Requirement | Pi can reach the SBC's IP:port on the LAN |
+<a id="ros-2-discovery-policy"></a>
+<a id="remote-visualization"></a>
+<a id="firewall-ports-summary"></a>
 
-This link is documented in full on
-[Communication Architecture](../architecture/communication-architecture.md). It is plaintext and
-unauthenticated, so it assumes a **trusted robot network**.
-
-!!! success "Dedicated link configured and verified on 2026-07-15"
-    Pi 5 `/etc/netplan/60-sbc-link.yaml` sets `eth0` to static
-    `10.0.0.2/24` with DHCP disabled. After `netplan apply`, the link was 100
-    Mbps/full duplex, the route to `10.0.0.1` used `eth0`, ping had no loss,
-    and the bridge remained connected. The SBC pins `10.0.0.1/24` in
-    `/etc/network/interfaces`; `patrolbot-wired-ip.service` re-applies it after
-    carrier loss or reboot.
-
-The installed Pi 5 override is:
-
-```yaml
-network:
-  version: 2
-  ethernets:
-    eth0:
-      dhcp4: false
-      addresses: [10.0.0.2/24]
-      optional: true
-```
-
-For a replacement installation, apply this only during a supervised maintenance
-window, then validate with `ip -4 addr show eth0`, `ip route get 10.0.0.1`,
-`ping 10.0.0.1`, bridge connection logs, and `docker/status.sh` before any motion
-test. Do not open a separate probe connection to the single-client hardware
-server while the bridge is active.
-
-## ROS 2 discovery policy
-
-| Setting | Value | Where |
+| Boundary | Configuration owner | Verify without taking ownership |
 |---|---|---|
-| `ROS_DOMAIN_ID` | `0` | set by Compose/launch on Pi 5 |
-| Middleware | FastDDS | default |
-| Discovery | `LOCALHOST` (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`) | one YAML anchor used by every Compose service |
+| Controller to SBC | Host serial relay owns the controller device. `systemd/start-server.sh` expects IPv4 loopback reachability on 7000. | Local listener and controller packet receipt are separate. Check host policy and ARIA logs. |
+| SBC to Pi | `bridge_node.py` declares `server_ip` and `server_port` (defaults `10.0.0.1:7272`). Check configured overrides. | Assign distinct addresses on the dedicated subnet, verify link and route selection, avoid conflicting management routes. Check existing socket ownership and bridge session. |
+| ROS on Pi | `docker/docker-compose.yml`: host networking and IPC, domain 0, `rmw_fastrtps_cpp`, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`. | Observe from the same environment on the Pi. An empty laptop graph is expected. Do not widen DDS discovery to diagnose the web path. |
+| Pi to server | `WEB_BRIDGE_SERVER_URL` targets `/ws/robot`; `WEB_BRIDGE_TOKEN` matches the device credential. | Confirm DNS, clock, certificate chain, WebSocket upgrade and device generation. This is outbound from the Pi. |
+| Browser to server | Production nginx exposes 80/443, proxies to the internal server on 8000. Match public name, TLS certificate, allowed origin and OIDC callback. | Check HTTPS health, sign-in, `/ws/ui` snapshot and a new frame independently. |
 
-Change only the scalar at the top of `docker/docker-compose.yml`:
+The host OS owns interface names, persistent network configuration,
+firewall rules and relay startup. Neither Compose nor the bridge provisions
+those. Keep management access separate from the dedicated base link.
 
-```yaml
-x-patrolbot-config:
-  ros_discovery_range: &ros_discovery_range LOCALHOST
-```
+## When connectivity fails
 
-Raw DDS has no authentication, authorization, or read-only boundary.
-Keep discovery local to the Pi and use SSH or the authenticated dashboard for
-remote observation. If core and web bridge use separate release directories,
-both releases must set `LOCALHOST` before their containers are recreated.
+<a id="checklist"></a>
 
-```bash
-# Read-only status over the management channel:
-ssh robot-pi2 'cd /home/ubuntu/patrolbot-repo && ./docker/status.sh'
-```
-
-## Remote visualization
-
-Run ROS CLI observation on the Pi over SSH or use the dashboard. A LAN or VPN
-client cannot discover the Pi's local-only graph directly.
-
-The previous FastDDS Discovery Server experiment for VPN RViz was reverted on 2026-06-29. The unit
-file and old XML profiles may still exist as backups, but they are **not the current runtime state**:
-
-| Component | Status |
-|---|---|
-| `patrolbot-discovery.service` | on disk but disabled |
-| `FASTRTPS_DEFAULT_PROFILES_FILE` in ROS 2 services | not set |
-| Current discovery mode | Pi-local (`LOCALHOST`) |
-
-The old discovery-server experiment is still not part of the current design.
-
-## Firewall / ports summary
-
-| Port | Machine | Purpose |
-|---|---|---|
-| 7000 | SBC | socat → base serial (localhost use by ARIA) |
-| 7272 | SBC | telemetry server (Pi connects) |
-| DDS/RTPS | Pi only | ROS graph discovery and transport |
-
-## Checklist
-
-- [ ] Pi `eth0` has `10.0.0.2/24` and can reach `10.0.0.1:7272`.
-- [ ] Core containers use `ROS_DOMAIN_ID=0` and one consistent discovery policy.
-- [ ] When set to `SUBNET`, the operator accepts that `/cmd_vel`, action servers, and
-      `/initialpose` are directly discoverable from the LAN.
-- [ ] Set the YAML scalar back to `LOCALHOST` when raw LAN DDS is no longer required.
+Compare interface and routing state with the configured endpoint **before**
+changing an address. A second TCP connection is not a harmless health probe:
+the server expects a single hardware client. The bridge defaults to a 5 s
+connect timeout, 3 s receive timeout and 3 s reconnect delay; distinguish
+each from age-based sample rejection. A new hardware session can change
+without a new odometry epoch. See [debugging](../development/debugging.md)
+and [origin recovery](../internals/state-machines.md#amcl-and-origin-recovery).

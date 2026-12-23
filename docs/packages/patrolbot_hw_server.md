@@ -5,44 +5,45 @@ description: The SBC's standalone C++ ARIA server — the hardware data source t
 
 # patrolbot_hw_server (SBC)
 
-The SBC's entire robot software: one C++ program, `patrolbot_server`, that speaks ARIA to the
+The SBC hardware service runs `patrolbot_server`, a C++ program that speaks ARIA to the
 hardware and a plain-text protocol to the Pi. It is **not a ROS package** — just a `Makefile`
 project linked against ARIA.
+Consult the [ARIA reference and installation notes](../reference/hardware-manuals.md#aria)
+for library conventions and the [guide, Ch. 9](../reference/hardware-manuals.md#guide)
+for the controller protocol.
 
-!!! info "SBC source and live verification"
-    On 2026-07-22 the system units, user server unit, single TCP client,
-    deployed source/binary checksums, and live stationary telemetry were
-    revalidated. The commissioned server keeps motors disabled at startup and
-    exposes separate, idempotent charge-release and motor-enable operations.
+The [source baseline](../architecture/overview.md#source-revisions) describes
+the server implementation. Installed binaries and the active profile need independent verification.
 
 | | |
 |---|---|
-| **Deploys to** | **SBC** (robot main PC; Pi endpoint `10.0.0.1:7272`, lab SSH may be `172.20.87.231`) |
+| **Target** | **SBC**; one Pi hardware client on TCP 7272 |
 | **Build** | `Makefile` (`g++ -I/usr/local/Aria/include -lAria -lArNetworking -lpthread`) |
-| **Binary** | `patrolbot_server` (32-bit i386 executable; deployed atomically from a tested candidate) |
-| **Source** | `hardware/patrolbot_hw_server/` in this repository; deployed to `~/patrolbot_hw_server/` on the SBC |
+| **Binary** | `patrolbot_server` |
+| **Source** | `hardware/patrolbot_hw_server/` in the robot repository |
 | **Runs ROS 2?** | **No** |
 
 ## Purpose
 
 Be the robot's hardware data source. Connect ARIA to the Pioneer base and the SICK laser, enable
-sonar, keep motors disabled until a deliberate control request succeeds, stream telemetry to the
+sonar, retain the existing motor state at startup, stream telemetry to the
 Pi, and accept drive and bounded hardware-control requests back. Nothing on the SBC participates
 in navigation — that all lives on the Pi.
 
 ## Interfaces
 
 This program's "public interface" is the [TCP wire
-protocol](../architecture/communication-architecture.md), not ROS:
+protocol](../reference/wire-protocol.md), not ROS:
 
 | Direction | Line | Rate |
 |---|---|---|
-| SBC → Pi | `ODOM:x,y,th,vx,vth|LASER:r1,...,rN` | ~20 Hz |
-| SBC → Pi | `AUX:SONAR=..|BATT=..|FLAGS=..|DOCK=..` | ~4–5 Hz (every 5th nav frame) |
-| SBC → Pi | `HELLO:PROTOCOL=2:FEATURES=UNDOCK` | once, on accept |
+| SBC → Pi | `ODOM`, `LASER`, age and origin | once per loop, nominal maximum about 20 Hz |
+| SBC → Pi | `AUX` sonar, battery, flags, dock and laser state | every second iteration, nominal maximum about 10 Hz |
+| SBC → Pi | Protocol 2 `HELLO` with features and origin | once, on accept |
 | Pi → SBC | `DRIVE:linear:angular` | on demand |
-| Pi → SBC | `CHARGE_RELEASE` / `MOTOR_ENABLE` / `DOCK_RESET` `:request_uuid` | deliberate zero-motion request only |
+| Pi → SBC | Charge release, motor enable/disable, dock reset, scanner power | correlated control requests |
 | Pi → SBC | `UNDOCK:uuid:clearance:speed:timeout:validation` | the exclusive dock-departure operation |
+| Pi → SBC | `MANUAL_UNDOCK` with the fixed controller profile | SBC-owned reverse and turn |
 | Pi → SBC | `UNDOCK_CANCEL:target_uuid` | names the operation being cancelled |
 | SBC → Pi | `ACK:...` / `RESULT:...` | correlated control response |
 | SBC → Pi | `UNDOCK_EVENT:...` / `UNDOCK_RESULT:...` | undock progress and terminal frame |
@@ -52,46 +53,40 @@ protocol](../architecture/communication-architecture.md), not ROS:
 The SBC owns physical separation from the charger outright: charger release, motor enable,
 reverse velocity, encoder displacement, charge-state recovery, stall detection, rear sonar and
 bumper safety, and the completion decision. While an `UNDOCK` runs, ordinary `DRIVE` is refused
-and the maintenance commands are refused; only cancellation and E-stop are accepted.
+including zero. A new motor disable can interrupt the operation. Cancellation,
+physical stop inputs and the independent watchdog remain relevant.
 
 The machine lives in `undock.cpp`/`undock.hpp`, which include **no ARIA headers and perform no
 I/O** — every decision is a pure function of an explicit hardware snapshot, so the whole thing is
 unit-testable off the robot. `patrolbot_server.cpp` is the only translation unit that maps
 `ArRobot` onto those structures and applies the resulting effects.
 
-Configuration lives in `undock_profile.conf`, deployed alongside the binary. A production undock
-is refused with `HARDWARE_PROFILE_UNCOMMISSIONED` until the rear-sonar indices, E-stop semantics
-and fault masks in that file have been physically measured. See
-[State machines](../internals/state-machines.md) for both diagrams.
+Check `undock_profile.conf` alongside the installed binary. The
+[profile predicate](../reference/limitations.md#undocking-refuses-without-a-commissioned-hardware-profile)
+checks flags and mappings, not the underlying measurements. See the
+[dock observer and departure traces](../internals/state-machines.md#charging-and-the-dock-observer).
 
 ## Commissioning probe
 
-`patrolbot_commission_probe` (built with `make probe`) fills in those unmeasured facts.
+`patrolbot_commission_probe` (built with `make probe`) can collect evidence for the profile.
 
-**Its default mode is strictly passive**: it reads ARIA telemetry at 20–50 Hz and writes CSV,
-including each sonar's geometry, range and age, so the rear transducer indices can be identified.
-It never sends a velocity command, never enables or disables motors, and never sends a charging
-command.
+**Even the default mode enables sonar.** The
+[probe](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/hardware/patrolbot_hw_server/patrolbot_commission_probe.cpp)
+opens a controller connection and records sonar geometry, range and age for
+transducer identification. The default mode does not request velocity, change
+motor enable or send a charge command. It is not a passive log reader.
 
-`--allow-single-charge-release` is an **active** mode, not a read-only one. It issues exactly one
+`--allow-single-charge-release` is an **active** mode. It can issue at most one
 µARCS `CHARGE 0` after a logged baseline, and only when reported motion is stably zero, the motors
 are already disabled, the confirmation token is supplied, and no production server is running.
 There is no motor-enable and no motion path in any mode, and `CHARGE 1` is never sent.
 
 !!! danger "Single-owner hardware connection"
-    `socat` runs without `fork` and only one process may hold the base connection, so the probe
-    **cannot** run while `patrolbot_server` is active — it refuses to start if it detects one. To
-    use it, stop the service with the robot stationary and motors disabled, run the probe, then
-    restart the service:
-
-    ```bash
-    ssh robot-sbc 'systemctl --user stop patrolbot-server.service'
-    ssh robot-sbc 'cd /home/ros/patrolbot_hw_server && ./patrolbot_commission_probe \
-      --seconds=120 --out=/tmp/commission.csv -rh 127.0.0.1 -rrtp 7000'
-    ssh robot-sbc 'systemctl --user start patrolbot-server.service'
-    ```
-
-    The Pi bridge drops and reconnects automatically. Do not restart `socat-boot.service`.
+    The probe requires exclusive controller access and refuses a detected
+    server or occupied port. It belongs to separately supervised commissioning
+    with a stationary base and motors disabled. For diagnostics use the
+    [existing startup logs](#read-only-base-motion-inventory); do not
+    interrupt the hardware service to collect routine evidence.
 
 Units are converted from ARIA's mm/deg to m/rad **before** sending.
 
@@ -113,24 +108,24 @@ flowchart TB
 
 - **ARIA connections:** `ArRobotConnector` to the base (routed through the socat TCP bridge with
   `-rh 127.0.0.1 -rrtp 7000`), `ArLaserConnector` to the SICK on `/dev/ttyS2`. Sonar is enabled and
-  motors are explicitly disabled at startup.
-- **Telemetry build:** each section is assembled defensively under `robot.lock()`. The `AUX` line
-  is emitted as a **separate, independent** line every 5th nav frame so an AUX build/parse problem
-  can never disturb the navigation-critical `ODOM|LASER` line.
+  motor enable is neither requested nor forcibly cleared at startup.
+- **Telemetry build:** navigation and auxiliary lines share the socket but have
+  separate Pi publication queues. Check [timing and loss](../architecture/communication-architecture.md).
 - **Server loop:** single-client. An outer `while (robot.isRunning())` loop wraps `accept()`, so
   the server re-accepts automatically after each Pi disconnect.
-- **Self-healing:** a consecutive-`EAGAIN` guard (~3 s) plus `SO_KEEPALIVE` + `TCP_USER_TIMEOUT
-  = 5000 ms` detect a silently-gone Pi and break to re-`accept()` promptly (instead of spinning on
-  a full send buffer for minutes).
-- **Command watchdog:** if no `DRIVE` arrives for 750 ms, the server commands zero velocity. It also
-  stops the base on Pi disconnect before accepting the next client.
-- **Motor policy:** `DRIVE` never enables motors. Only a canonical-UUID `MOTOR_ENABLE` request can
-  call ARIA `enableMotors()`, and it is rejected unless the robot is stationary, charge state is
-  zero, the E-stop is clear, telemetry is valid, and fault flags are zero.
-- **Charge release:** `CHARGE_RELEASE` disables motors if necessary, confirms them stably off,
-  sends µARCS command 68/argument 0 exactly once, and confirms stable charge state zero. It never
-  sends velocity or enables motors. Reusing the same UUID replays the cached result instead of
-  repeating the hardware action.
+- **Send stalls:** the [server loop](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/hardware/patrolbot_hw_server/patrolbot_server.cpp)
+  drops the session after 300 consecutive retryable send failures (`EAGAIN`,
+  `EWOULDBLOCK` or `EINTR`). Progress resets the count. With a 50 ms loop
+  sleep this is roughly 15 s plus processing, not a deadline. TCP keepalive
+  and `TCP_USER_TIMEOUT` (5 s) are independent of this counter.
+- **Command watchdog:** an ordinary `DRIVE` gap over 750 ms triggers zero.
+  Exclusive departure has its own lease. Disconnect requests zero and motor disable.
+- **Motor policy:** `DRIVE` never enables motors. See the [power predicate](../devices/actuators.md)
+  and [motion matrix](../safety/safety-chain.md). Exclusive departure has its own enable phase.
+- **Charge release:** when charging, `CHARGE_RELEASE` disables motors if needed,
+  requests µARCS command 68/argument 0 and checks for stable charge state zero.
+  An already released base with motors disabled can succeed without another
+  controller command. Replay requires an entry still in the server cache.
 - **Stale laser handling:** stale cached SICK readings are not streamed as live data. When the laser
   is disconnected or stale, the server emits an empty `LASER:` field so the Pi safety path detects
   sensor loss.
@@ -139,21 +134,15 @@ flowchart TB
 
 ## Why the serial bridge (`socat`)?
 
-The base and the ARIA server both wanted `/dev/ttyS0`, which is a single-holder device. A boot-time
-`socat-boot.service` opens `/dev/ttyS0` once and exposes it as `TCP:7000`; the ARIA server then
-reaches the base over that socket (`-rrtp 7000`) rather than contending for the serial device. This
-resolves the serial conflict cleanly.
+In the documented host layout, the relay owns the serial device and the
+server connects to its local TCP listener. A listener on 7000 does not prove
+that ARIA is receiving controller packets. See [startup dependencies](../architecture/execution-flow.md).
 
 ## Deployment
 
-| Service | Type | Role |
-|---|---|---|
-| `patrolbot-wired-ip.service` | systemd **system** | keep `10.0.0.1/24` applied to `enp2s5` with `Restart=always` |
-| `socat-boot.service` | systemd **system** | bridge `/dev/ttyS0` → TCP:7000 at boot |
-| `patrolbot-server.service` | systemd **user** | run `patrolbot_server -rh 127.0.0.1 -rrtp 7000` at boot |
-
-The user service needs `loginctl enable-linger ros` once to start without a login. The architecture
-notes record this as done.
+The repository supplies `patrolbot-server.service`. Host network setup,
+relay service and user-service startup without a login are independent
+installation checks.
 
 ### Read-only base motion inventory
 
@@ -173,20 +162,19 @@ the server reports the inventory unavailable; do not substitute model defaults
 for missing evidence. Do not restart the service or connect a second client
 merely to obtain this log.
 
-## Building (on the SBC)
+## Building the server { #building-on-the-sbc }
 
-```bash
-cd ~/patrolbot_hw_server
-make -B test               # mandatory: the SBC RTC can make mtimes unreliable
-make -B patrolbot_server   # g++ ... -lAria -lArNetworking -lpthread
-```
+Run the [portable tests](../development/testing.md#sbc-server-tests),
+then use the [target-compatible build](../getting-started/building.md#sbc-server)
+and confirm the linked ARIA version.
 
 Do not execute a candidate beside the live server: port 7272 and the ARIA/socat path are
-single-owner resources. Deployment uses a checksum-backed backup, atomic binary replacement, and
-a restart of only `patrolbot-server.service`.
+single-owner resources. For a supervised update, preserve the [rollback set](../deployment/updates.md),
+replace the verified binary atomically while stopped and check the
+[service prerequisites](../deployment/robot-deployment.md#sbc-services).
 
 ## Where to read more
 
-- The protocol in full: [Communication Architecture](../architecture/communication-architecture.md).
+- The protocol in full: [Wire Protocol](../reference/wire-protocol.md).
 - The Pi end: [`patrolbot_bridge`](patrolbot_bridge.md).
 - What the SBC half cannot do: [Limitations](../reference/limitations.md).

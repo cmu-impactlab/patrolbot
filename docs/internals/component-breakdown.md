@@ -1,62 +1,40 @@
 ---
 title: Component Breakdown
-description: Every component of PatrolBot classified as Used, Maybe (legacy), or Not Used (dead code), so the live system is never confused with the cruft around it.
+description: Component ownership in the standard source profile and boundaries requiring deployment verification.
 ---
 
 # Component Breakdown
 
-This page classifies **every** component using the project's Used / Maybe / Not-Used taxonomy. The
-point is honesty: documentation that treats dead code as load-bearing is worse than none. Only the
-**Used** components are documented elsewhere as part of the live system; **Maybe** components get a
-single line in [Legacy Components](legacy-components.md); **Not Used** components are listed here
-once as cleanup candidates and nowhere else.
+This is a source index. For process ownership and the optional web bridge,
+see the [launch map](../ros2/launch-system.md). Local network and relay
+setup are host prerequisites; their installed units have not been verified.
 
-## Used — the live system
+<a id="used-the-live-system"></a>
+
+## Standard source profile
 
 | Component | Machine | Role | Documented in |
 |---|---|---|---|
 | `patrolbot_server` | SBC | ARIA TCP server | [package](../packages/patrolbot_hw_server.md) |
-| `patrolbot-wired-ip.service` | SBC | keep `10.0.0.1/24` on `enp2s5` | [deployment](../deployment/robot-deployment.md) |
-| `socat-boot.service` | SBC | serial→TCP shim | [deployment](../deployment/robot-deployment.md) |
+| Host network and serial relay | SBC | External prerequisites | [execution flow](../architecture/execution-flow.md) |
 | `patrolbot-server.service` | SBC | run the server at boot | [deployment](../deployment/robot-deployment.md) |
 | `patrolbot_bridge` / `bridge_node` | Pi | TCP↔ROS bridge | [package](../packages/patrolbot_bridge.md) |
 | `patrolbot_navigation` (launch, params, maps) | Pi | Nav2 stack | [package](../packages/patrolbot_navigation.md) |
 | `patrolbot_localization_launch.py` / `patrolbot_navigation_launch.py` | Pi | patched Nav2 launches (`bond_timeout: 0.0`) | [launch](../ros2/launch-system.md) |
-| `second_map.{pgm,yaml}` | Pi | active 3192×2205 map at 0.075 m/px | [package](../packages/patrolbot_navigation.md) |
+| `second_map.{pgm,yaml}` | Pi | Default Floor 2 catalog entry, 3192×2205 at 0.075 m/px | [package](../packages/patrolbot_navigation.md) |
 | `cmuq_1st_floor.{pgm,yaml}` | Pi | active selectable Floor 1 catalog entry | [floor maps](../deployment/floor-maps.md) |
 | `patrolbot_interfaces`, `patrolbot_dock_manager` | Pi | typed contracts and guarded undock; no automatic dock-in | [packages](../packages/package-overview.md) |
-| `patrolbot_joy_teleop.py` | Pi | Xinput teleop | [node](../ros2/nodes.md#patrolbot_joy_teleop) |
+| `patrolbot_joy_teleop.py` | Pi | XInput teleop | [node](../ros2/nodes.md#patrolbot_joy_teleop) |
 | `laser_static_tf` | Pi | `base_link→laser_frame` | [node](../ros2/nodes.md#laser_static_tf) |
 | `patrolbot-launch` | Pi | mobile base | [package](../packages/patrolbot-launch.md) |
 | `mux.yaml`, `smoother.yaml`, `lifecycle_mgr.py` | Pi | mux + smoother config/mgr | [package](../packages/patrolbot-launch.md) |
 | `docker/` | Pi 5 | main Docker Compose runtime | [deployment](../deployment/docker.md) |
 
-## Maybe — kept, not active
+## Source versus runtime { #summary-counts }
 
-These are real but not part of the running stack. Each is one line in
-[Legacy Components](legacy-components.md); none get their own page.
+Use the [package inventory](../packages/package-overview.md) for build
+counts. A package can be present in an image without a launched node.
 
-| Component | Why "Maybe" |
-|---|---|
-| `rosaria2` package | superseded direct-ARIA driver, kept as source-only fallback |
-| `lms200_sanitizer.py` | `/bad_scan → /good_scan` fixer; no `/bad_scan` publisher today |
-| `patrolbot_nav.rviz` | operator RViz layout (manual use) |
-| `patrolbot_docking_plugins`, docking-server YAML | retained dock-in prototype; no generic docking server launched; the mux input is active for guarded undock turning |
-
-## Removed dead code
-
-The empty component container, unused EKF reference, and obsolete alternate
-driver, joystick/keyboard, smoother, and LiDAR launch experiments were removed
-after dependency review. They remain recoverable from Git history and verified
-deployment backups rather than being shipped as dormant production inputs.
-
-## Summary counts
-
-| Label | Approx. count |
-|---|---|
-| **Used** | main Pi 5 Docker stack plus SBC services |
-| **Maybe** | versioned fallbacks and references listed above |
-
-The numbers are approximate and exclude ARIA library internals and colcon `build/`. The taxonomy
-itself — not just the counts — is the deliverable: keep it current when components are added or
-retired (see [Coding Standards](../development/coding-standards.md#keep-written-docs-in-sync-with-the-live-system)).
+<a id="maybe-kept-not-active"></a><a id="removed-dead-code"></a>
+See [Legacy components](legacy-components.md) for retained alternatives,
+unused launch inputs and removals.

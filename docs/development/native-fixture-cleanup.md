@@ -1,4 +1,16 @@
-# Native functional fixture cleanup
+---
+title: Native ROS test fixtures
+description: How native ROS tests drain callbacks, preserve failure evidence and distinguish missing output from a stop.
+---
+
+# Native ROS test fixtures { #native-functional-fixture-cleanup }
+
+Use the [native functional gate](testing.md#native-ros-functional-gate) to
+run the suite. The [fixture](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/ros2_ws/src/patrolbot_bridge/test/native_fixture.py)
+owns test resources. The [evidence runner](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/docker/native_ci_gate.py)
+decides whether the run qualifies. Neither verifies physical stopping.
+
+## Teardown order
 
 The bridge, manual-undock, dock-manager and Collision Monitor integration tests
 share source-only support in `ros2_ws/src/patrolbot_bridge/test/native_fixture.py`.
@@ -12,12 +24,15 @@ Cleanup stops dispatch and joins the spin thread, cancels queued worker calls
 and drains running callbacks, disposes inactive rclpy tasks, then shuts down the
 ROS executor before destroying nodes and the context. Bridge stop signals are set and its manual/transport
 workers are joined before its node destructor can release handles.
-The TEST ONLY worker-pool drain deliberately uses rclpy's private
+
+## Executor compatibility
+
+The test-only worker-pool drain deliberately uses rclpy's private
 `MultiThreadedExecutor._executor`, requiring a standard-library
 `ThreadPoolExecutor`: work submitted to that pool may not
 yet be counted by the executor's callback work tracker. Destroying task guards
 before that queue settles can leave a worker accessing an invalid handle.
-The TEST ONLY task adapter supports the legacy `_tasks` list of
+The test-only task adapter supports the legacy `_tasks` list of
 `(task, entity, node)` tuples and the cached Jazzy 7.1.11 layout:
 `_pending_tasks` dict, `_ready_tasks` deque, and MultiThreadedExecutor's `_futures`
 list. It snapshots tasks before and after draining, including completed handlers
@@ -38,15 +53,11 @@ These private accesses are confined to fixture support; production rclpy is
 unchanged. Pool draining and task disposal run in a daemon thread joined with
 the fixture timeout, so a stuck coroutine finalizer also retains ROS handles.
 
-The extracted cached executor bypasses its work-tracker wait in `shutdown()`.
-The parent's controlled diagnostic returned True in 0.000096 seconds while a
-callback remained blocked; it did not reproduce InvalidHandle. A later candidate
-run passed 785 bridge tests but emitted never-awaited handler warnings and was
-not accepted as clean. The native gate now promotes never-awaited coroutine
-RuntimeWarnings to errors and rejects them in recorded evidence even if a local
-warning filter overrides that promotion. The parent native ROS run must validate
-this disposal against installed Jazzy; portable mocks alone do not prove that
-the intermittent warning is fixed.
+An earlier executor check returned from `shutdown()` while a callback
+remained blocked. A passing test count also masked never-awaited coroutine
+warnings. The native gate treats those warnings as errors and checks the
+recorded evidence even when local filters differ. Recheck teardown against
+the installed Jazzy executor whenever its private layout changes.
 
 Each wait is bounded. A stuck dispatcher or callback fails teardown and retains
 ROS handles/context rather than freeing handles still in use; external fake and
@@ -54,6 +65,8 @@ child-process cleanup is still attempted. A stuck Python thread cannot safely
 be killed in process, so the enclosing CI process remains the final containment.
 The owner relies on constructors to clean allocations if they raise internally;
 it owns nodes once their constructors return.
+
+## Collision Monitor evidence
 
 Collision Monitor writes combined output to `ROS_LOG_DIR/collision_monitor.log`
 when CI supplies the uploaded evidence directory, or pytest's retained temporary
@@ -100,27 +113,15 @@ output dispatch through rclpy's callback-group gate. The existing three-worker
 executor and node lifetimes are unchanged. Lock order is producer then
 observation; receive takes only observation.
 
-The policy-only `c720374` native evidence showed correct rear-forward and final
-clear-arc outputs sourced about 0.000140 s and 0.000142 s after their commands,
-but received 1.275731 s and 1.544796 s later; graph counts were all one. Sensor
-callbacks also stalled. This demonstrates observation delay rather than wrong
-Collision Monitor output. The old shared lock and default callback group both
-provided blocking paths; the evidence does not identify which path caused those
-specific delays or exclude OS/DDS/executor scheduling. Portable event-controlled
-regressions block scan, sonar, command publication and graph lookup and require
-receipt before releasing the producer. They also require world transitions to
-drain pending sonar and keep paired arrays atomic. They prove those fixture
-blocking paths are removed, not that native scheduling delays are resolved.
-No timeout, freshness guard, scenario retry or velocity assertion is relaxed.
+## Why receipt time matters
 
-Hosted PR85 evidence at `ab99323` showed all three STOP cases timing out waiting
-for output, with the first polygon STOP logged about 0.13 s after activation.
-Missing output discovery combined with Nav2 1.3.14's suppression of repeated
-zeros after `stop_pub_timeout` is a plausible explanation, not a demonstrated
-root cause. Portable simulations cover delayed output discovery/transport, a
-single zero followed by suppression, scenario publication exactly once, stale
-output rejection, preserved sonar staleness, and bounded readiness failures for
-each graph connection. They do not replace the parent's native ROS validation
-against the installed middleware and Nav2 version.
+Historical native runs showed correct outputs produced within a millisecond
+but observed more than a second later. Other runs logged a polygon stop
+without a matching received zero. Delayed discovery and suppression of
+repeated zeros could explain missing output; the observations do not isolate
+a cause. Do not convert a missing sample into a successful stop assertion.
 
-Offline regression: `python -m pytest docker/tests/test_native_fixture_cleanup.py`.
+`docker/tests/test_native_fixture_cleanup.py` exercises blocked producers,
+delayed discovery, stale samples, single-zero delivery and cleanup failures.
+Repeat the native gate after changing executor, middleware or Nav2 versions;
+portable fixtures cannot establish native scheduling behavior.

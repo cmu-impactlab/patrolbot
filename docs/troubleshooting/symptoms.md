@@ -1,172 +1,141 @@
 ---
 title: Troubleshooting
-description: Symptom-first diagnosis — what the operator observes, what actually causes it, and what to do about it.
+description: Symptom-first checks for motion holds, controller feedback, Nav2, telemetry, departure, and deployment.
 ---
 
-# Troubleshooting
+# Troubleshooting { #troubleshooting }
 
-Organised by what you observe, not by which component is at fault. For tool-oriented
-investigation techniques, see [Debugging](../development/debugging.md).
+Capture the symptom, time window, and current hardware session before
+changing anything. Start with [Pi status and logs](../development/debugging.md#pi-5-status-and-logs).
+For build or sign-in issues, use the [build triage](../development/debugging.md#docker-and-build-failures)
+or [dashboard diagnostics](../development/debugging.md#dashboard-and-authentication).
 
-Before anything else, run the readiness report:
+## The robot does not move { #the-robot-does-not-move }
 
-```bash
-cd ~/patrolbot-repo && ./docker/status.sh
-```
+### Motors are disabled { #motors-are-disabled }
 
-## The robot does not move
+Check fresh `/patrolbot/base_state` and diagnostics. `DRIVE` cannot enable motors.
+Do not issue a power request to diagnose a hold. Check the
+[authorization matrix](../safety/safety-chain.md#command-by-state).
 
-### Motors are disabled
+### The E-stop is latched { #the-e-stop-is-latched }
 
-The most common cause. Motors do not enable themselves, and a `DRIVE` command never enables
-them. Check `/diagnostics` for the motors-enabled flag, then call `/patrolbot/motor_enable`.
+Software reports E-stop but cannot clear the physical device. Verify local
+recovery, motor state and outstanding operation ownership independently.
 
-### The E-stop is latched
+### The safety watchdog is holding a stop { #the-safety-watchdog-is-holding-a-stop }
 
-Software cannot see past it and cannot clear it. Recovery requires a physical `PWR ON` at the
-robot, followed by an explicit motor enable. A latched E-stop has been mistaken for a software
-fault more than once — check it early.
+Check the hold reason and the age of scan, odometry, battery, and base state.
+A lost SBC link can stale several inputs at once. Exclusive SBC motion has
+a separate lease watchdog. See [watchdog behavior](../safety/safety-chain.md#watchdogs-and-emergency-stop).
 
-### The safety watchdog is holding a stop
+### The robot is docked { #the-robot-is-docked }
 
-The watchdog claims mux priority 10 and nothing else can drive while it does. It trips on
-stale `/scan` (0.5 s), stale `/odom` (0.5 s), stale base state (0.75 s), stale `/battery`
-(1.0 s), battery at or below 23.0 V, an asserted E-stop, or a base fault.
-
-Because the SBC supplies almost all of those, **losing the SBC link trips several at once**.
-That is the intended response, not a bug.
-
-### The robot is docked
-
-Charging contact inhibits motion. Leaving the dock is the undock operation's job — see
+Ordinary nonzero `DRIVE` requires confirmed clearance. A charge bit alone
+does not establish contact or clearance. For departure see
 [Running the Robot](../operations/running-the-robot.md).
 
-## The F710 does not vibrate for a blocker
+## The F710 does not vibrate for a blocker { #the-f710-does-not-vibrate-for-a-blocker }
 
-First confirm input still works: the receiver should appear as Logitech F710 in
-XInput mode, `/dev/input/js0` should exist, and `/joy` should be fresh. Then
-inspect the `joy_node` startup log. `No haptic (rumble) available` means SDL
-could read the controller but could not open the event device for
-force-feedback effect upload.
+Confirm the F710 is in XInput mode, its input device is present, and
+`/joy` is fresh. The `joy_node` message `No haptic (rumble) available`
+points to the force-feedback device path. Check the bringup input mount,
+permissions, and feedback logs. See [blocker rumble](../devices/interfaces.md#blocker-rumble).
 
-The F710 also has a dedicated **Vibration** button that enables or disables
-rumble inside the handheld controller. This state is not visible to Linux:
-effect upload and playback can report success while the controller suppresses
-the motors. Press the button once; Logitech documents a short vibration as
-disabled and a long vibration as enabled. If the controller cannot produce
-that local acknowledgement, replace its AA batteries before changing ROS or
-container configuration. Keep the rear mode switch at `X` (XInput).
+The handheld's Vibration button can suppress rumble even when Linux reports
+successful playback. Check local acknowledgement and the AA batteries
+before changing ROS or container settings. Observe feedback during an
+already authorized operation with a reported blocker.
 
-The `navigation` Compose service must have both
-`/dev/input:/dev/input:rw` and `c 13:* rw`. Recreate only `patrolbot-navigation` after a
-permission change, then verify its log reports haptic availability.
+## The robot freezes mid-doorway { #the-robot-freezes-mid-doorway }
 
-For a no-motion channel check, publish one finite `JoyFeedback` pulse only with
-the operator's consent, follow it with intensity `0.0`, and confirm odometry
-twist stays zero. Do not press RB with a nonzero stick as a haptic test unless a
-separate bounded velocity attempt has been explicitly authorized.
+Compare localization and clearance against the inflated costmap. Then trace
+controller output through Collision Monitor and the final mux. The configured
+controller disables internal collision detection; the downstream monitor
+can still stop the robot. See [obstacle layers](../packages/patrolbot_navigation.md#obstacles-in-a-changing-building).
 
-## The robot freezes mid-doorway
+## Every Nav2 node died at once { #every-nav2-node-died-at-once }
 
-Check that `use_collision_detection` is still `false` on the controller. With `true`, RPP
-checks its lookahead arc using the *inscribed* radius; in a doorway the inflation band covers
-the whole opening, so the check never clears and the robot stops with no error message.
+Nav2 components share one process. Inspect the first exit in the
+[navigation logs](../development/debugging.md#pi-5-status-and-logs), then
+compare scan and TF timestamps across the restart. The supplied navigation
+configuration disables `base_shift_correction` after a historical reconnect
+failure involving a scan older than the rebuilt TF cache.
 
-## Every Nav2 node died at once
+## Nav2 came back empty after the SBC returned { #nav2-came-back-empty-after-the-sbc-returned }
 
-The Nav2 stack is composed into a single container process, so one uncaught exception kills all
-of them together.
+Distinguish absent components from configured but inactive ones. Check the
+[launch group](../ros2/launch-system.md), `odom → base_link`, current epoch,
+map identity, seed acceptance and pending lifecycle calls. A transform tolerance
+is not a component loading deadline. A returned socket does not release a
+[localization hold](../internals/state-machines.md#amcl-and-origin-recovery).
 
-The classic trigger is `base_shift_correction` set to `True` on the collision monitor. After a
-bridge or SBC reconnect there is a brief TF gap; a scan arrives stamped earlier than the
-rebuilt TF cache, and the resulting `tf2::BackwardExtrapolationException` is not caught. It
-**MUST** stay `False`.
+## Goals abort with "Failed to make progress" { #goals-abort-with-failed-to-make-progress }
 
-## Nav2 came back empty after the SBC returned
+Compare measured displacement to the configured progress checker. Trace the [velocity chain](../development/debugging.md#robot-wont-move-under-navigation-but-localization-is-fine).
+An obstacle, a hold and a hardware refusal can all prevent progress.
 
-Containers were up, but no Nav2 nodes were in the graph.
+## Goals abort with "Costmap timed out waiting for update" { #goals-abort-with-costmap-timed-out-waiting-for-update }
 
-Costmap activation needs the `base_link` → `odom` transform. With the SBC down the bridge
-publishes no odometry, so with a short activation timeout the costmap fails to activate, the
-lifecycle manager aborts bringup, and the container stays alive but empty — so nothing restarts
-it. `transform_tolerance: 1.0` widens that window. If it happens anyway, restart the navigation
-container once the bridge is publishing.
+Compare actual scan, TF, and costmap update latency with the installed
+control and update rates. See [topic and TF checks](../development/debugging.md#missing-or-stale-topics).
 
-## Goals abort with "Failed to make progress"
+## Goals are rejected immediately { #goals-are-rejected-immediately }
 
-Historically caused by an untuned DWB controller scoring a near-stationary trajectory best —
-commanding about 0.05 rad/s, below the base deadband, so the robot never moved. The deployed
-controller is RPP, which rotates in place to face the path first. If this reappears, confirm
-the controller plugin is actually RPP.
+Locate the rejecting layer: dashboard session or owner, map revision and
+localization, or navigation lifecycle. Odometry rejection can occur on a live link.
 
-## Goals abort with "Costmap timed out waiting for update"
+## `/odom`, `/scan`, `/sonar` and `/battery` all went silent together { #odom-scan-sonar-and-battery-all-went-silent-together }
 
-The local costmap is updating more slowly than the controller runs. Deployed values are 5 Hz
-for the local costmap against a 5 Hz controller; if the costmap has been lowered to 1 Hz, this
-is the result.
-
-## Goals are rejected immediately
-
-Either the Nav2 lifecycle nodes are not active, or the robot has no valid pose. A silent
-`/odom` means the SBC link is down, not that Nav2 is broken.
-
-## `/odom`, `/scan`, `/sonar` and `/battery` all went silent together
-
-The SBC link is down. All base data crosses one TCP socket at `10.0.0.1:7272`, so it fails as a
-unit. Nodes stay up and containers stay healthy — only the data stops.
-
-Check the link, then the SBC. The bridge reconnects on its own every 3.0 s.
+Check `link_connected`, session changes and bridge liveness. The common
+socket is one failure point, but a stopped bridge or DDS mismatch can look
+similar. Compare [session and topic evidence](../development/debugging.md#missing-or-stale-topics).
 
 !!! warning "Do not open a second client"
     Only one bridge client is expected on port 7272. Opening another to "check the protocol"
     disturbs the session the robot is using.
 
-## The robot drifts or jumps while undocking
+## The robot drifts or jumps while undocking { #the-robot-drifts-or-jumps-while-undocking }
 
-Expected while docked. The dock structure fills the laser's near field, the AMCL match score
-drops, and the filter starts guessing elsewhere. A narrow docked-only allowance covers this
-while the SBC reports mated plates and the pose already agrees with the surveyed dock pose.
+Distinguish measured chassis motion from a changed `map → odom` estimate.
+Inspect encoder progress, lateral drift, yaw, clearance and the hardware
+session before attributing a jump to AMCL. [Managed departure](../internals/state-machines.md#managed-departure)
+uses local evidence; a global estimate is not a substitute for clearance.
 
-`max_position_variance` **MUST NOT** be raised to work around it — that value still gates
-general navigation.
+## Undock refuses with `HARDWARE_PROFILE_UNCOMMISSIONED` { #undock-refuses-with-hardware_profile_uncommissioned }
 
-## Undock refuses with `HARDWARE_PROFILE_UNCOMMISSIONED`
+The server did not accept its hardware profile for this operation. Check
+installed profile validity and measured mappings. The file in Git cannot
+identify a different physical dock or prove the installed settings.
 
-`undock_profile.conf` has no measured profile for this dock. The profile is site-specific and
-is not shipped with the image, so a robot moved to a new dock refuses until remeasured. This is
-designed behavior, not a fault.
+## Undock stops immediately with `SENSOR_BLOCKED` { #undock-stops-immediately-with-sensor_blocked }
 
-## Undock stops immediately with `SENSOR_BLOCKED`
+Exclusive reverse uses SBC rear checks. Inspect channel age, near-field validity
+and minimum range. A fresh close echo differs from a missing reading. See
+[sonar acquisition](../devices/sensors.md#sonar).
 
-Reverse motion is governed by `rear_velocity_stop`, sourced from four sonar transducers at
-`min_points: 1`. One credible echo stops it. Sonar also reflects off dock structure and
-sound-absorbing surfaces unpredictably — check what is actually behind the robot before
-assuming a sensor fault.
+## The dock state is stuck at `FAULT_STOPPED` { #the-dock-state-is-stuck-at-fault_stopped }
 
-## The dock state is stuck at `FAULT_STOPPED`
+Inspect the physical fault and fresh stationary evidence before considering
+`/patrolbot/dock_reset`. This is distinct from acknowledging a manual operation
+or restarting software. Check the [reset predicates](../internals/state-machines.md#faults-reset-and-interrupted-work).
 
-It is cleared only by an explicit `/patrolbot/dock_reset`. Nothing clears it automatically.
+## RViz or `ros2` CLI on a laptop sees nothing { #rviz-or-ros2-cli-on-a-laptop-sees-nothing }
 
-## RViz or `ros2` CLI on a laptop sees nothing
+The deployed discovery policy confines DDS to the Pi. Use the
+[dashboard or authorized Pi-side ROS diagnostics](../deployment/remote-operation.md#supported-observation-path).
 
-With the `LOCALHOST` discovery policy, an empty graph on the laptop is
-expected. Run ROS CLI observation on the Pi over SSH, or use the dashboard.
+## The robot reports front bumper contact while docked { #the-robot-reports-front-bumper-contact-while-docked }
 
-## The robot reports front bumper contact while docked
+Verify actual contact and the installed panel mapping. A docked indication
+alone cannot explain a pressed panel. The SBC applies independent
+[directional checks](../safety/safety-chain.md#arbitration-and-obstacle-handling).
 
-Normal. The dock holds the two centre-front bumper panels (`0x1800`) active.
+## A deployment change had no effect { #a-deployment-change-had-no-effect }
 
-Note also that `bumper_enforcement_enabled` is `False`, so bumper contact does not stop the
-robot in any case.
-
-## A deployment change had no effect
-
-Three usual causes:
-
-1. The `install/` tree was not rebuilt — editing `src/` alone changes nothing at runtime.
-2. The container was not restarted, so it is still running the old launch, params, or scripts.
-3. The image tag in `docker/.env` still points at the previous build.
-
-Confirm with the revision and source-tree digest reported by `./docker/status.sh`.
+Compare the running image ID and installed files with the intended revision.
+The bridge reads a mounted parameter file; installed code can still be older.
+Check effective startup state, mounts, overlay order and role recreation in
+the [candidate review](../deployment/updates.md#review-a-candidate).
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->

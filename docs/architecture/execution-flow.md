@@ -1,145 +1,112 @@
 ---
 title: Execution Flow
-description: What runs when — from boot through steady-state operation — across the SBC and main Pi 5, including Docker restart behavior and Nav2's staged activation.
+description: How the SBC user service and Pi Docker roles start, which processes they own and when navigation can become ready.
 ---
 
-# Execution Flow
+# Execution flow
 
-This page describes the system's behavior over **time**: which processes start, in what order,
-and how control settles into steady state. The byte-level data view is on
-[Data Flow](data-flow.md); a finer-grained boot timeline with timings is on
-[Startup Sequence](../internals/startup-sequence.md).
+<a id="boot-the-sbc-and-pi-5-autostart"></a>
 
-## Boot — the SBC and Pi 5 autostart
+There is no single boot clock. The SBC can wait for its controller while the Pi
+starts its ROS processes. The dashboard can display a map while the robot has no
+valid pose. Read the [system diagram](overview.md) as a set of dependencies,
+not a fixed startup order.
 
-Neither runtime needs an operator to launch its software. The SBC uses systemd
-(with user-service **linger**), while Docker restores the Pi 5 Compose containers.
+## SBC: from relay to server
 
-```mermaid
-flowchart TB
-    subgraph SBCBOOT["SBC boot"]
-        S0["patrolbot-wired-ip.service (system)\nkeep enp2s5 at 10.0.0.1/24"]
-        S1["socat-boot.service (system)\n/dev/ttyS0 → TCP:7000"]
-        S2["patrolbot-server.service (user)\nARIA connect + listen :7272"]
-        S1 --> S2
-    end
+<a id="sbc-services"></a>
 
-    subgraph PIBOOT["Pi 5 boot — Docker Compose"]
-        P1["patrolbot-bringup container\ntwist_mux + velocity smoother"]
-        P2["patrolbot-bridge container\nbridge_node"]
-        P3["patrolbot-navigation container\nNav2"]
-    end
+1. The user unit `hardware/patrolbot_hw_server/systemd/patrolbot-server.service`
+   orders itself after the network-online target. The controller and serial relay
+   are external prerequisites.
+2. `systemd/start-server.sh` in that directory checks for a local IPv4 listener on
+   port **7000** for up to 20 seconds. That check cannot tell whether the controller
+   will answer. Exit status **75** prevents automatic restart; the unit otherwise
+   specifies a three-second restart delay.
+3. `hardware/patrolbot_hw_server/patrolbot_server.cpp` creates a new odometry
+   origin identifier, connects ARIA to the base through the relay, enables sonar
+   and sets up the scanner interface. It leaves motor enable in the hardware's
+   existing state. Startup is not a motor-disable command.
+4. The server accepts a Pi client on **7272**. Scanner connection proceeds
+   independently; a successful [TCP session](communication-architecture.md)
+   does not prove that usable laser readings exist.
 
-    S2 -. "TCP :7272" .-> P2
-```
+## Pi: from Compose to ROS processes
 
-### SBC services
+<a id="pi-5-containers"></a>
 
-| Service | Type | Starts | Purpose |
-|---|---|---|---|
-| `patrolbot-wired-ip.service` | system | at boot | Keeps `10.0.0.1/24` applied to `enp2s5`, including after carrier loss |
-| `socat-boot.service` | system | at boot | Holds `/dev/ttyS0` open and bridges it to TCP:7000 so ARIA reaches the base over a socket |
-| `patrolbot-server.service` | user (linger) | at boot | Runs `patrolbot_server -rh 127.0.0.1 -rrtp 7000` — ARIA connects to base (via socat) + laser, serves :7272 |
+`docker/docker-compose.yml` defines three core services sharing `PATROLBOT_IMAGE`.
+All use host networking and IPC, ROS domain `0`, `rmw_fastrtps_cpp` and `LOCALHOST`
+discovery by default. This lets the Pi roles find each other locally. The SBC link
+and the optional outbound dashboard connection use their own protocols. Neither
+requires broadcasting the ROS graph onto the LAN.
 
-The `-rh 127.0.0.1 -rrtp 7000` flags route ARIA through the socat bridge, which is what resolves
-the otherwise-fatal serial conflict (two processes wanting `/dev/ttyS0`). See
-[`patrolbot_hw_server`](../packages/patrolbot_hw_server.md).
-
-### Pi 5 containers
-
-Three Compose services share one immutable image and use `restart: unless-stopped`:
-
-| Container | Command | Restart policy |
+| Service | Entry point selected by Compose | Ownership |
 |---|---|---|
-| `patrolbot-bringup` | `ros2 launch patrolbot-launch bringup.xml` | `unless-stopped` |
-| `patrolbot-bridge` | `ros2 run patrolbot_bridge bridge_node` | `unless-stopped` |
-| `patrolbot-navigation` | `ros2 launch patrolbot_navigation bringup.launch.py` | `unless-stopped` |
+| `bringup` | `tuning_run --role bringup` → `patrolbot-launch/launch/bringup.xml` | Input devices, final velocity mux and smoother, joystick, feedback and safety watchdog |
+| `bridge` | `bridge_node` with `patrolbot_bridge/config/bridge_params.yaml` | SBC session, sensor publication, drive checks, hardware requests, odometry origin and map transitions |
+| `navigation` | `tuning_run --role navigation` → `patrolbot_navigation/launch/bringup.launch.py` | Localization and navigation components, static laser transform and separate dock manager |
+| `web-bridge` (optional profile) | Separate image and dashboard source mount → `patrolbot_web_bridge.bridge_node` | [Dashboard transport](data-flow.md#robot-to-dashboard-communication) and explicitly enabled command adapters |
 
-!!! success "Mobile-base launch target"
-    The Pi 5 bringup container launches the installed package by name. The old
-    `~/build_backup/patrolbot-launch/` target was removed.
+<a id="manual-equivalent"></a>
 
-!!! info "Current runtime"
-    The main Pi 5 runtime is Docker Compose. The manual commands below still work
-    for development.
+Package paths here are under `ros2_ws/src/`. The first and third roles go through
+`patrolbot_bridge/patrolbot_bridge/tuning_run.py`, which checks shared initialization
+state before executing the selected launch. The state volume is writable by `bridge`
+and read-only for `bringup` and `navigation`. Retained settings can affect startup
+even though the current tuning service exposes only read/status operations
+(`patrolbot_bridge/patrolbot_bridge/tuning_service.py`).
 
-## Manual equivalent
-
-If running by hand (e.g., during development), the three services map to:
-
-```bash
-# 1. Mobile base — twist_mux + velocity smoother
-ros2 launch patrolbot-launch bringup.xml
-
-# 2. TCP bridge to the SBC
-ros2 run patrolbot_bridge bridge_node
-
-# 3. Nav2 full stack
-ros2 launch patrolbot_navigation bringup.launch.py
-```
+`patrolbot-launch/launch/bringup.xml` includes `mobile_base.xml`, `smoother.xml` and
+`patrolbot_navigation/launch/manual_control.launch.py`. This last file belongs to the
+navigation **package** but runs under **bringup**. `patrolbot-launch/lifecycle_mgr.py`
+checks holds and manages the final smoother's configuration and activation, including
+after a respawn. A process name alone does not show that it can forward commands.
 
 ## Nav2 staged activation
 
-`bringup.launch.py` does not bring the whole stack up at once; it stages activation:
+<a id="steady-state-control-loop"></a>
 
-```mermaid
-sequenceDiagram
-    participant Launch as bringup.launch.py
-    participant Cont as nav2_container
-    participant Loc as localization (map_server + amcl)
-    participant Nav as navigation (costmaps, planner, controller, ...)
+The navigation launch starts `nav2_container`, a ROS component process **inside**
+the navigation Docker service. It also starts the dock manager and static transform
+publisher outside that process. Two launch includes manage different groups:
 
-    Launch->>Cont: start component_container_isolated
-    Launch->>Loc: load composable nodes (immediately)
-    Loc-->>Loc: map ready; map→odom waits for an authorized pose
-    Note over Launch: TimerAction waits 20 s
-    Launch->>Nav: load composable nodes (after 20 s)
-    Nav-->>Nav: costmaps inflate large map (goal-ready after staged activation)
-    Note over Cont: if nav2_container exits → launch shuts down → Docker restarts service container
-```
+1. `patrolbot_localization_launch.py` loads the map server and AMCL immediately.
+   A map can be available before AMCL has a trusted pose.
+2. A **20-second timer** schedules `patrolbot_navigation_launch.py` to reduce
+   competition with map loading. It does not test localization. The navigation
+   lifecycle manager requests configuration before activation.
+3. With the required Nav2 changes, the bridge can hold or resume navigation as
+   map identity, odometry origin and localization evidence change. A pose seed
+   starts a check; a valid subsequent estimate and usable transforms are separate
+   requirements. See `patrolbot_bridge/patrolbot_bridge/epoch_runtime.py` and
+   `map_runtime.py` beside it.
 
-The staging matters operationally:
+**Check the image as well as the launch files.** `docker/Dockerfile` selects the
+current robot packages and excludes the legacy direct ARIA driver `rosaria2`.
+`docker/Dockerfile.nav2-fixes` separately applies `docker/nav2-patches/`, including
+configure-first lifecycle support, localization checks and goal-specific path
+lookup. The base recipe alone does not demonstrate those features. The core image,
+overlays, source mounts and shared state all matter when reproducing behavior.
 
-- **Localization services load in seconds.** The map becomes available first; `map→odom` remains
-  invalid until an operator supplies a pose through an authorized local interface.
-- **Navigation lags by design.** The heavy half is delayed 20 s so costmap inflation does not
-  starve localization during the container's sequential node loading. After the boot-time
-  network-wait fix, goal readiness is expected around ~70 s from power-on; older cold-boot
-  measurements were around ~3 min.
-- **Setting a Nav2 *Goal* requires navigation active**; the map and pose estimate do not.
+## Restart boundaries
 
-The detailed timeline is on [Startup Sequence](../internals/startup-sequence.md); the lifecycle
-state machine is on [State Machines](../internals/state-machines.md).
+<a id="restart-and-recovery-flows"></a>
 
-## Steady-state control loop
+The core Compose roles specify `restart: unless-stopped`. If the Nav2 component
+process exits, the [navigation launch shuts down](software-architecture.md#crash-handling-tear-down-dont-respawn).
+Bringup and the hardware bridge have separate lifetimes. Losing a TCP peer instead
+starts [link recovery](communication-architecture.md#self-healing-hardened-on-both-ends).
+Neither restart establishes physical readiness.
 
-Once everything is active, the system runs a continuous loop:
+The optional web bridge uses `docker/Dockerfile.web-bridge` and dashboard code.
+The Compose definition expects a host reset socket directory and group; the
+supervisor under `docker/system-reset/` requires separate installation. Commands
+and reset default off. With a socket configured, **either** enable flag can
+start the [reset adapter](../deployment/remote-operation.md#reset-and-readback).
+The supervisor must separately report availability.
 
-```mermaid
-flowchart LR
-    A["SBC streams ODOM|LASER @20 Hz"] --> B["bridge → /odom /scan + TF"]
-    B --> C["AMCL: map→odom"]
-    B --> D["costmaps mark/clear from /scan"]
-    C --> E["RPP @5 Hz computes cmd_vel"]
-    D --> E
-    E --> F["velocity_smoother → collision_monitor stop-box"]
-    F --> G["twist_mux (joy can override) → teleop smoother"]
-    G --> H["/cmd_vel → bridge → DRIVE → SBC → base"]
-    H --> A
-```
-
-Loop rates worth knowing: RPP controller **5 Hz**, `local_costmap` update **5 Hz** (raised from
-1 Hz to match the controller — a mismatch previously caused "Costmap timed out" goal aborts), velocity
-smoothers **20 Hz**, bridge TF **50 Hz**.
-
-## Restart and recovery flows
-
-| Event | What happens |
-|---|---|
-| Bridge process crashes | The `patrolbot-bridge` container exits/restarts and reconnects to :7272 |
-| A Nav2 node or `nav2_container` dies | `OnProcessExit` → launch `Shutdown` → Docker restarts `patrolbot-navigation` → fresh launch |
-| SBC link drops and returns | Bridge reconnects every 3 s; Nav2 stays active (`bond_timeout: 0.0`); data resumes automatically |
-| **Physical SBC reboot** | ARIA odometry resets to 0,0,0; localization remains invalid until the operator deliberately supplies a fresh pose |
-| Pi 5 reboot | Docker restarts all three Compose containers (`unless-stopped`) |
-
-See [Debugging](../development/debugging.md) for Pi 5 status and container-log commands.
+For the separate dashboard deployment, `infrastructure/docker-compose.production.yml`
+in [patrolbot-dashboard](overview.md#source-revisions) defines a server with persistent
+SQLite storage and an nginx proxy on a backend network. The proxy depends on server
+health, not on a robot connection.

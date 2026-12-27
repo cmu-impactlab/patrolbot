@@ -1,31 +1,33 @@
-# Live observations and desired tuning are separate
+---
+title: Historical tuning readback notes
+description: Record the design of independent ROS parameter observations.
+search:
+  exclude: true
+---
 
-The `readback` member of a tuning snapshot is a read-only observation lane. It
-works before configuration-store initialization and while runtime activation is
-disabled. It never creates a revision, sets a parameter, changes a lifecycle,
-publishes velocity or supplies a localization pose.
+# Historical tuning readback notes { #live-observations-and-desired-tuning-are-separate }
 
-Shape: `source: "ros_parameters"`, `age_s`, `hardware_session_generation`,
-`values` (logical ID to observed scalar or null), and `limits` (observed final
-smoother limits or null). Only fixed source nodes from the reviewed registry are
-queried. Missing nodes/parameters remain null; packaged YAML is never substituted
-for an observation. Readbacks may expose out-of-policy drift, but such drift may
-not raise a display/policy ceiling. Observations expire after three seconds and
-cannot cross hardware sessions. Their age includes the start of the whole query
-batch, not merely the final service reply.
+This historical engineering note records the separation between observations
+and saved configuration. For current behavior, see
+[configuration ownership](reference/configuration.md#startup-versus-readback)
+and [dashboard readback](deployment/remote-operation.md#reset-and-readback).
 
-Synchronous observation waits and policy disk validation run on one retained
-worker, not ROS executor timer callbacks. This prevents poll overlap from
-starving the executor threads required to deliver the service responses. Read
-requests never trigger another policy disk refresh. The worker is stopped and
-joined with the existing bridge workers before ROS node teardown.
+The snapshot's independent `readback` member can report ROS observations before
+store initialization. It carries `source: "ros_parameters"`, `age_s`,
+`hardware_session_generation`, logical-ID `values` and final smoother `limits`.
+The observer queries only source nodes in the reviewed registry. Missing values
+remain null. Freshness starts at the beginning of the query batch and is scoped
+to the hardware session. Out-of-policy drift can be
+displayed as evidence while the [motion policy](safety/safety-chain.md) still
+sets the ceiling.
 
-This observation does **not** establish `active_known` or a committed revision.
-Those still require exact revision/digest/parameter verification. That read-only
-verification no longer depends on permission to activate nodes.
+The bridge uses a retained worker for synchronous observation waits and policy
+disk validation so overlapping polls cannot starve executor threads needed for
+ROS replies. Read requests consume the cached observations without triggering
+another disk refresh. The bridge joins the worker before ROS node teardown.
 
-Save, apply, redeploy, and restore are no longer supported runtime operations.
-`write_disabled_reason` reports that the service is read-only; the compatibility
-write and activation flags are always false. An uninitialized snapshot remains
-readable with null session/revision, and existing ACTIVE configuration and motion
-limits remain in force.
+An observation alone cannot set `active_known`. That status requires fresh
+verification of the committed revision, its generated digest and the running
+parameters. Review `tuning_readback.py` and `tuning_service.py` in the bridge
+package and the cases in `test_tuning_parameter_readback.py` and
+`test_tuning_service.py`.

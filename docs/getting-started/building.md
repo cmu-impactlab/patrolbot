@@ -1,113 +1,88 @@
 ---
 title: Building
-description: Build PatrolBot from source — the Pi colcon workspace, the SBC ARIA server, and the Docker image used by the main Pi 5 runtime.
+description: Select a build for the ROS workspace, SBC server or dashboard and verify which artifacts it produces.
 ---
 
 # Building
 
-PatrolBot builds in two places: a **colcon** workspace on the Pi and a **Makefile** project on the
-SBC. This page is the build reference; environment setup is on [Installation](installation.md).
+Choose the smallest build that exercises your change. The
+[dashboard tutorial](quickstart.md) needs no native build. Use clean,
+disposable builders without robot devices, live networking to the robot or
+deployment environments.
 
-## Pi: colcon workspace
+## ROS 2 Jazzy workspace
+
+<a id="pi-colcon-workspace"></a>
+
+Start in `patrolbot/ros2_ws/` with a fresh Bash environment. Match
+[docker/Dockerfile](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/docker/Dockerfile):
+Jazzy ROS base, colcon common extensions, CMake, build-essential, Python YAML,
+Nav2 bringup, twist mux, joy, tf2_ros, rclcpp_components and urg_node.
+Installed drivers need not be launched. Resolve manifest dependencies and
+use a compatible system Python; a dashboard venv is not the ROS underlay.
 
 ```bash
-cd ~/ros2_ws
-colcon build --symlink-install
+source /opt/ros/jazzy/setup.bash
+colcon list
+colcon build --packages-select patrolbot_interfaces patrolbot_bridge \
+  patrolbot_dock_manager patrolbot_docking_plugins patrolbot-launch patrolbot_navigation
+```
+
+Use the exact hyphen in `patrolbot-launch`. Exclude `rosaria2`. Review
+failed or aborted packages before using any resulting install. In a **new**
+shell in the same workspace:
+
+```bash
+source /opt/ros/jazzy/setup.bash
 source install/setup.bash
-export ROS_DOMAIN_ID=0
+ros2 pkg prefix patrolbot_bridge
+ros2 interface show patrolbot_interfaces/msg/BaseState
 ```
 
-Build a single package while iterating:
+<a id="verifying-the-build"></a>
+<a id="clean-rebuild"></a>
+
+Check that the prefix belongs to this install and the definition includes
+`session_generation` and `lidar_scan_age`. For a leaf-only edit build
+that package against already installed dependencies. For an interface,
+toolchain or branch change rebuild all six in a fresh tree. Changes to
+launch, YAML and plugins must reach the install rules and effective runtime
+paths. This workspace alone does not supply the [patched Nav2 overlay](../deployment/docker.md).
+
+## SBC server
+
+<a id="sbc-aria-server"></a>
+
+On an ABI-compatible **build host**, `hardware/patrolbot_hw_server/Makefile`
+expects `/usr/local/Aria/{include,ArNetworking/include,lib}`, Aria,
+ArNetworking and pthread. From `patrolbot/`:
 
 ```bash
-colcon build --packages-select patrolbot_bridge
-# or patrolbot_interfaces / patrolbot_dock_manager /
-# patrolbot_docking_plugins / patrolbot_navigation / patrolbot-launch
+make -C hardware/patrolbot_hw_server -B all
+make -C hardware/patrolbot_hw_server test-aria
 ```
 
-The production image builds six packages; `rosaria2` remains a seventh source-only legacy fallback:
+<a id="running-linttests"></a>
 
-| Package | Build type | Notes |
-|---|---|---|
-| `patrolbot_interfaces` | ament_cmake | typed hardware/docking messages, services, and action |
-| `patrolbot_bridge` | ament_python | the TCP bridge |
-| `patrolbot_dock_manager` | ament_python | guarded dock orchestration |
-| `patrolbot_docking_plugins` | ament_cmake | dormant typed Nav2 charging plugin |
-| `patrolbot_navigation` | ament_cmake | Nav2 + teleop + TF |
-| `patrolbot-launch` | ament_python | mobile base (`twist_mux` + final velocity smoother) |
-| `rosaria2` | ament_cmake | legacy; needs external ARIA and is excluded from Docker |
+`-B` forces recompilation. The resulting `patrolbot_server` is a build
+artifact. `test-aria` exercises the SIP fixture, not controller hardware.
+Check target architecture and linked library versions. Without ARIA, use
+the [portable suites](../development/testing.md) instead. Never run a
+commissioning probe alongside the server.
 
-The Pi 5 `patrolbot-bringup` container launches the mobile-base package by name:
-`ros2 launch patrolbot-launch bringup.xml`. The
-old `~/build_backup/patrolbot-launch/` deployment target was removed on 2026-06-28 and should not
-be recreated.
+## Dashboard and containers
 
-All seven source packages are versioned by the monorepo. Deployed Pi working trees must not
-contain nested `.git` directories.
+<a id="docker-image-for-the-pi-5"></a>
 
-## SBC: ARIA server
+From `patrolbot-dashboard/frontend/` after [installation](installation.md):
 
 ```bash
-cd ~/patrolbot_hw_server
-make -B test
-make -B patrolbot_server  # force rebuild because the legacy SBC RTC can skew mtimes
+npm run build
+npm run check-bundle
 ```
 
-Produces the `patrolbot_server` binary. No colcon, no ROS. See
-[`patrolbot_hw_server`](../packages/patrolbot_hw_server.md). Use the live source
-when reachable and `SKILLS/sbc-architecture.md` as the detailed architecture record.
+<a id="next"></a>
 
-## Docker image for the Pi 5
-
-The image is built from the monorepo root:
-
-```bash
-cd ~/patrolbot-repo/docker
-cp .env.example .env
-docker compose build
-```
-
-See [Docker Deployment](../deployment/docker.md) for prerequisites, cutover, verification, and
-rollback and readiness reporting.
-
-## Verifying the build
-
-```bash
-# Main Pi 5 runtime
-cd ~/patrolbot-repo
-./docker/status.sh
-docker exec patrolbot-bridge bash -lc \
-  'source /opt/ros/$ROS_DISTRO/setup.bash && ros2 pkg executables patrolbot_bridge'
-
-# SBC
-ls -l ~/patrolbot_hw_server/patrolbot_server
-```
-
-## Running lint/tests
-
-```bash
-cd ~/ros2_ws
-colcon test --packages-select patrolbot_interfaces patrolbot_bridge \
-  patrolbot_dock_manager patrolbot_docking_plugins patrolbot-launch \
-  patrolbot_navigation
-colcon test-result --verbose
-```
-
-These are flake8 / pep257 / copyright (ament lint) checks — style gates, not behavior tests. See
-[Testing](../development/testing.md).
-
-## Clean rebuild
-
-```bash
-cd ~/ros2_ws
-rm -rf build install log
-colcon build --symlink-install
-```
-
-Remember: `build/`, `install/`, and `log/` are **generated** — never edit them as if they were
-source ([Repository Structure](../internals/repository-structure.md)).
-
-## Next
-
-- [Quickstart](quickstart.md) — run what you just built.
-- [Workspace Setup](../development/workspace-setup.md) — the full development environment.
+Check TypeScript and Vite output, then the initial download budget. The
+production image has its own build recipe. Continue to [image construction](../deployment/docker.md),
+[testing](../development/testing.md) or [diagnosing a build failure](../development/debugging.md).

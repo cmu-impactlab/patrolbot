@@ -1,7 +1,7 @@
-site_name: PatrolBot Docs
+site_name: PatrolBot Developer Guide
 site_description: >-
-  Architecture, ROS 2 reference, and operations guide for PatrolBot — a two-machine
-  (SBC + Raspberry Pi) ROS 2 patrol robot built on a Pioneer PatrolBot-SH base.
+  PatrolBot developer guide: architecture, offline simulation, hardware references,
+  ROS 2, dashboard integration, testing and deployment.
 site_author: CMU ImpactLab
 repo_name: cmu-impactlab/patrolbot
 repo_url: https://github.com/cmu-impactlab/patrolbot
@@ -76,19 +76,21 @@ extra_javascript:
   - assets/javascripts/mermaid-config.js
 
 extra:
-  homepage: https://cmu-impactlab.org/
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/cmu-impactlab/patrolbot
 
 nav:
   - Home: index.md
-  - Getting Started:
-      - Installation: getting-started/installation.md
+  - Start Developing:
+      - Repository Structure: internals/repository-structure.md
+      - Installation and Offline Kit: getting-started/installation.md
+      - First Run with Simulated Telemetry: getting-started/quickstart.md
+      - Workspace and Feature Changes: development/workspace-setup.md
       - Building: getting-started/building.md
-      - Quickstart: getting-started/quickstart.md
   - Architecture:
       - Overview: architecture/overview.md
+      - Architecture Decisions: architecture/decisions.md
       - Software Architecture: architecture/software-architecture.md
       - Hardware Architecture: architecture/hardware-architecture.md
       - Communication (SBC ↔ Pi): architecture/communication-architecture.md
@@ -103,17 +105,16 @@ nav:
       - Launch System: ros2/launch-system.md
   - Devices:
       - Device Overview: devices/device-overview.md
+      - Hardware Manuals and Technical References: reference/hardware-manuals.md
       - Sensors: devices/sensors.md
       - Actuators: devices/actuators.md
       - Controllers: devices/controllers.md
       - Interfaces: devices/interfaces.md
   - Safety:
-      - Safety Chain: safety/safety-chain.md
+      - Motion Authorization and Safety: safety/safety-chain.md
   - Operations:
       - Running the Robot: operations/running-the-robot.md
       - Controller Manual Undocking: operations/controller-undocking.md
-  - Troubleshooting:
-      - Symptoms: troubleshooting/symptoms.md
   - Maintenance:
       - Upkeep: maintenance/upkeep.md
   - Packages:
@@ -124,32 +125,36 @@ nav:
       - rosaria2 (legacy): packages/rosaria2.md
       - patrolbot_hw_server (SBC): packages/patrolbot_hw_server.md
   - Development:
-      - Workspace Setup: development/workspace-setup.md
       - Coding Standards: development/coding-standards.md
       - Testing: development/testing.md
-      - Debugging: development/debugging.md
+      - Native ROS Test Fixtures: development/native-fixture-cleanup.md
       - Profiling: development/profiling.md
+      - Floor Map Development: deployment/floor-maps.md
+  - Troubleshooting:
+      - Symptoms: troubleshooting/symptoms.md
+      - Debugging by Boundary: development/debugging.md
   - Deployment:
-      - Robot Deployment: deployment/robot-deployment.md
-      - Docker Deployment: deployment/docker.md
+      - Docker and Nav2 Builds: deployment/docker.md
       - Network Setup: deployment/network-setup.md
-      - Remote Operation: deployment/remote-operation.md
-      - Updates: deployment/updates.md
+      - SBC, Pi and Dashboard: deployment/robot-deployment.md
+      - Dashboard Integration: deployment/remote-operation.md
+      - Updates and Rollback: deployment/updates.md
   - Internals:
-      - Repository Structure: internals/repository-structure.md
       - Component Breakdown: internals/component-breakdown.md
       - Startup Sequence: internals/startup-sequence.md
-      - State Machines: internals/state-machines.md
+      - State Machines and Execution Traces: internals/state-machines.md
       - Legacy Components: internals/legacy-components.md
   - Contributing:
       - Contributing: contributing/contributing.md
-      - Documentation Standards: contributing/documentation-standards.md
+      - Maintaining the Documentation: contributing/documentation-standards.md
       - Pull Request Process: contributing/pull-request-process.md
       - Release Process: contributing/release-process.md
   - Reference:
       - Configuration: reference/configuration.md
+      - Advanced Tuning and Readback: advanced-tuning.md
+      - Tuning Parameter Rules: tuning-parameter-rules.md
       - Wire Protocol: reference/wire-protocol.md
       - Limitations: reference/limitations.md
   - Glossary: glossary.md
   - FAQ: faq.md
-  - Changelog: changelog.md
+  - Changelog and Engineering History: changelog.md

@@ -1,173 +1,94 @@
 ---
 title: Running the Robot
-description: Day-to-day operation — bringing the stack up and down, checking readiness, driving manually, undocking, and running a navigation goal.
+description: Operator workflow for startup, readiness, manual driving, departure, navigation, and controlled shutdown.
 ---
 
-# Running the Robot
+# Running the Robot { #running-the-robot }
 
-This page covers normal operation of a commissioned robot. Every command runs **on the Pi**
-(`robot-pi2`) unless stated otherwise.
+Use this workflow on an authorized, commissioned robot. Review the
+[Safety Chain](../safety/safety-chain.md) and [Limitations](../reference/limitations.md)
+before commanding motion. For development, start with the
+[offline first run](../getting-started/quickstart.md).
 
-The key words **MUST**, **MUST NOT**, and **SHOULD** are to be interpreted as described in
-[RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+## Check readiness first { #check-readiness-first }
 
-Read [Safety Chain](../safety/safety-chain.md) and [Limitations](../reference/limitations.md)
-before commanding motion for the first time. The robot cannot see low obstacles, and bumper
-contact does not stop it.
+From the deployed robot checkout on the Pi, collect the
+[readiness report](../development/debugging.md#pi-5-status-and-logs).
+Container health establishes process availability. Check fresh hardware
+evidence, actual rest, and who owns motion before issuing an operation.
+The status report infers SBC availability from odometry, which can also be
+missing when a live link delivers [rejected samples](../devices/sensors.md#wheel-motion-gyro-and-odometry).
 
-## Check readiness first
+## Bring the stack up { #bring-the-stack-up }
 
-```bash
-cd ~/patrolbot-repo && ./docker/status.sh
-```
+Follow the [Pi startup procedure](../deployment/robot-deployment.md#raspberry-pi).
+Bringup hosts the joystick, mux, final smoother, and watchdog. The bridge
+owns the SBC connection. Navigation runs the composed Nav2 stack. The web
+bridge is optional. Use [deployment verification](../deployment/robot-deployment.md#deployment-verification)
+and [staged activation](../architecture/execution-flow.md#nav2-staged-activation)
+to determine readiness.
 
-This is read-only. It reports container liveness and health, the deployed image revision and
-source-tree digest, and whether the SBC socket at `10.0.0.1:7272` is reachable.
+## Bring the stack down { #bring-the-stack-down }
 
-Do not skip it. Every container can be `running` while the robot has no base data at all,
-because the SBC is a separate machine — see [Limitations](../reference/limitations.md).
+Follow [controlled shutdown](../deployment/robot-deployment.md#controlled-shutdown).
+Confirm physical rest and disabled motors locally and reconcile outstanding
+operations before stopping services. For emergencies, use the physical
+[E-stop](../safety/safety-chain.md#watchdogs-and-emergency-stop).
 
-## Bring the stack up
+## Verify the data path { #verify-the-data-path }
 
-```bash
-cd ~/patrolbot-repo
-docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
-```
+Check that accepted odometry and scan samples advance, the hardware session
+is current, and `odom → base_link` is available. Verify `map → odom`, map
+identity, and localization separately when the operation requires them.
+Follow [topic and TF diagnostics](../development/debugging.md#missing-or-stale-topics).
 
-The stack is four services:
+## Manual driving { #manual-driving }
 
-| Container | Role |
-|---|---|
-| `patrolbot-bringup` | Mux, smoother, teleop, watchdog |
-| `patrolbot-bridge` | The SBC TCP link — owns `/odom`, `/scan`, `/sonar`, `/battery` |
-| `patrolbot-navigation` | Nav2, composed into one container process |
-| `patrolbot-web-bridge` | Dashboard telemetry |
+Use the [gamepad controls](../devices/interfaces.md#controls) and check
+[motion ownership](../internals/state-machines.md#manual-takeover). An RB press
+requests goal cancellation. A canceled goal stays canceled. Manual input
+joins the velocity chain after Collision Monitor. Maintain physical clearance
+and consult the [remaining checks](../safety/safety-chain.md#arbitration-and-obstacle-handling).
 
-All use `network_mode: host`, `restart: unless-stopped`, and a 20 s stop grace period.
+## Enabling motors { #enabling-motors }
 
-Bring the **bridge up before navigation** when starting from cold. Nav2's costmaps need the
-`odom` → `base_link` transform to activate; without it, activation fails and the container
-stays alive but empty. The `transform_tolerance: 1.0` setting exists to widen that window —
-see [Configuration](../reference/configuration.md).
+Motor enable is a separate operation from ordinary driving. Check the
+[authorization matrix](../safety/safety-chain.md#command-by-state) and
+[service contract](../ros2/services.md) for request IDs and outcome handling.
+Use the guarded departure workflow for charger release and separation.
+Resolve uncertain results against fresh hardware evidence before retrying.
 
-## Bring the stack down
+## Undocking { #undocking }
 
-```bash
-docker compose -f docker/docker-compose.yml --env-file docker/.env down
-```
+Use the manager's `/patrolbot/undock` action for
+[managed departure](../internals/state-machines.md#managed-departure).
+Verify the installed profile matches the physical dock. The SBC supervises
+charger release and reverse using local evidence, including rear sonar and
+contact. After a verified stopped handoff, the bridge supervises a bounded
+Nav2 Spin. Establish valid localization separately before navigation.
 
-Stopping the stack does not stop the robot moving if it is already moving — it removes the
-source of new commands, and the base's own command timeout brings it to rest. To stop a moving
-robot, use the E-stop.
+[Controller manual undocking](controller-undocking.md) uses an SBC-owned
+turn and requires a matched, commissioned release. For either path,
+reconcile clearance and physical rest after partial or uncertain outcomes.
+Use the [fault-specific recovery](../internals/state-machines.md#faults-reset-and-interrupted-work).
 
-## Verify the data path
+## Navigation goals { #navigation-goals }
 
-After any restart, confirm the telemetry actually flows:
+Check the active map revision, current localization, and navigation
+readiness before submitting a goal. Use the surveyed dock pose only at the
+matching confirmed dock and floor. Use an authorized pose for the actual
+location elsewhere.
 
-```bash
-docker exec patrolbot-navigation bash -lc \
-  'source /opt/ros/jazzy/setup.bash && ros2 topic hz /scan'
-```
+See [dashboard command admission](../deployment/remote-operation.md#command-boundary)
+and the [ROS action contracts](../ros2/actions.md) for single destinations,
+ordered poses, and waypoint patrols. Follow the [goal execution trace](../internals/state-machines.md#navigate-and-stop)
+to interpret feedback, recovery motion, and completion.
 
-Expect 20–25 Hz on `/scan`, and about 5 Hz on `/sonar` and `/battery`. Also confirm both
-transforms exist:
+## Monitoring { #monitoring }
 
-```bash
-docker exec patrolbot-navigation bash -lc \
-  'source /opt/ros/jazzy/setup.bash && ros2 run tf2_ros tf2_echo odom base_link'
-```
-
-## Manual driving
-
-The joystick has mux priority 8 and outranks Nav2 (priority 5), so picking up the controller
-takes ownership mid-goal. Releasing it hands control back after the 0.5 s input timeout.
-
-Manual commands are bounded by the teleop smoother at 0.3 m/s and 0.7 rad/s, but they do
-**not** pass through the collision monitor. Nothing stops the robot for you while driving
-manually except the E-stop.
-
-## Enabling motors
-
-Motors do not enable themselves, and a `DRIVE` command never enables them.
-
-```bash
-docker exec patrolbot-navigation bash -lc \
-  'source /opt/ros/jazzy/setup.bash && ros2 service call /patrolbot/motor_enable \
-   patrolbot_interfaces/srv/MotorEnable "{request_id: \"<canonical-uuid>\"}"'
-```
-
-`request_id` **MUST** be a caller-generated canonical lowercase UUID. Resending the same id is
-safe — the SBC recognises the replay and does not act twice.
-
-Motor enable is permitted only where dock contact is impossible: dock state `CLEAR_CONFIRMED`
-or `UNKNOWN`, with the E-stop clear. Enabling motors in order to leave the dock is the undock
-operation's job, not this one's.
-
-## Undocking
-
-The controller Start-button, localization-independent variant is documented in
-[Controller manual undocking](controller-undocking.md). It is separate from the
-dashboard operation below and requires a matched, reviewed release before use.
-
-Contact separation is an exclusive SBC-owned operation exposed as an action:
-
-| Interface | Server | Purpose |
-|---|---|---|
-| `/patrolbot/undock` (action) | `patrolbot_dock_manager` | Guarded undock — the operator entry point |
-| `/patrolbot/initialize_dock_pose` (service) | `patrolbot_dock_manager` | Seed localization from the surveyed dock pose |
-| `/patrolbot/hardware_undock` (action) | `patrolbot_bridge` | Lower-level hardware undock |
-| `/patrolbot/charge_release` (service) | `patrolbot_bridge` | Release charging contacts only |
-| `/patrolbot/motor_enable` (service) | `patrolbot_bridge` | Enable motors |
-| `/patrolbot/dock_reset` (service) | `patrolbot_bridge` | Clear the SBC's `FAULT_STOPPED` dock state |
-
-Use `/patrolbot/undock` for normal operation. `/patrolbot/hardware_undock` is the layer beneath
-it and bypasses the dock manager's guards.
-
-An undock refuses with `HARDWARE_PROFILE_UNCOMMISSIONED` unless `undock_profile.conf` supplies
-a measured profile for this dock. That refusal is designed behavior.
-
-During undock the robot reverses, so the `rear_velocity_stop` polygon governs — four sparse
-sonar transducers with `min_points: 1`. A single echo halts the motion.
-
-The standard undock checks the stopped physical handoff, then runs its bounded
-bridge-owned Nav2 Spin using local odometry and the collision chain. It does not
-require or refresh AMCL, seed a pose, or resume global navigation. Success requires
-a stopped completion; navigation afterwards requires separate valid localization.
-Pending or unknown map/lifecycle ownership can still refuse the operation.
-See the [deployment acceptance checklist](v1-deployment-acceptance-20261122.md).
-
-## Navigation goals
-
-Localization **MUST** be valid before any goal. After a restart, seed the pose from the
-surveyed dock pose with `/patrolbot/initialize_dock_pose`; never accept a guessed pose and
-never force the map origin.
-
-```bash
-docker exec patrolbot-navigation bash -lc \
-  'source /opt/ros/jazzy/setup.bash && ros2 action send_goal /navigate_to_pose \
-   nav2_msgs/action/NavigateToPose "<goal>"'
-```
-
-| Action | Use |
-|---|---|
-| `/navigate_to_pose` | Single destination |
-| `/navigate_through_poses` | Ordered multi-pose run |
-| `/follow_waypoints` | Patrol-style waypoint list |
-
-Nav2 motion is capped at 0.22 m/s cruise (0.26 m/s ceiling) and passes through the collision
-monitor's `front_velocity_stop` polygon.
-
-## Monitoring
-
-DDS discovery stays on the Pi. Use the dashboard or run ROS CLI diagnostics
-on the Pi over SSH.
-
-```bash
-docker logs -f patrolbot-bridge
-docker exec patrolbot-navigation bash -lc \
-  'source /opt/ros/jazzy/setup.bash && ros2 topic echo /diagnostics'
-```
-
-`/diagnostics` carries the base flags — fault, stall, motors enabled, and E-stop state.
+Use the [dashboard or authorized Pi-side diagnostics](../deployment/remote-operation.md#supported-observation-path).
+Check the freshness of base state and diagnostics when interpreting faults,
+stalls, motor enable, and E-stop. Use [Troubleshooting](../troubleshooting/symptoms.md)
+to identify the failing boundary.
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->

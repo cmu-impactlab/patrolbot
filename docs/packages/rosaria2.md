@@ -1,17 +1,17 @@
 ---
 title: rosaria2 (legacy)
-description: The superseded direct-ARIA driver for the Pioneer base. Why it was replaced by the SBC server + bridge split, and the conflicts that make it incompatible with the live stack.
+description: How the superseded direct ARIA driver conflicts with the current hardware bridge and transform owners.
 ---
 
 # rosaria2 (legacy)
 
 The **original** robot driver: a C++ ROS 2 node that drove the Pioneer base directly through ARIA
-on the Pi. It is **built but not launched** in the production stack — superseded by the
+on the Pi. It is **excluded from the standard image and launch** — superseded by the
 [SBC server](patrolbot_hw_server.md) + [bridge](patrolbot_bridge.md) split. It is documented here
 so its status is unambiguous and so anyone tempted to re-enable it understands the conflicts first.
 
-!!! warning "Not part of the live system"
-    Nothing in the active stack runs `rosaria2`. It is classified **legacy / fallback**. Do not run
+!!! warning "Historical driver, excluded from the standard launch"
+    Do not run
     it alongside `patrolbot_bridge` — see [Conflicts](#conflicts-if-run-alongside-the-bridge).
 
 | | |
@@ -19,7 +19,7 @@ so its status is unambiguous and so anyone tempted to re-enable it understands t
 | **Deploys to** | **Raspberry Pi** (historically) |
 | **Build type** | `ament_cmake` (with `rosidl` message generation) |
 | **Executable** | `rosaria2_debug` (built from `src/test.cpp`) |
-| **Status** | built/installed, **not in any active launch** |
+| **Status** | Source only in the [standard build](../ros2/launch-system.md#from-image-to-process) |
 | **Versioning** | source-only legacy package in the PatrolBot monorepo |
 
 ## Why it was replaced
@@ -61,19 +61,16 @@ bool[] rear_bumpers
 
 ## Conflicts if run alongside the bridge
 
-Running `rosaria2` and `patrolbot_bridge` together breaks the robot in three ways:
+Running `rosaria2` alongside the standard profile risks three conflicts:
 
 1. **TF conflict on `odom→base_link`** — both broadcast it.
 2. **TF conflict on `base_link→laser_frame`** — `rosaria2`'s `laser_publisher` vs. the
    `laser_static_tf` in `bringup.launch.py`.
-3. **Double `cmd_vel` consumption** — both subscribe `cmd_vel`; the base receives velocity on two
-   channels.
+3. **Double `cmd_vel` consumption** — both drivers can consume the same commands.
 
-To use `rosaria2` at all you must disable `patrolbot_bridge` first and remap frames — i.e., revert
-to the old single-machine architecture. There is no supported mixed mode.
+There is no supported mixed mode.
 
 ## Status classification
 
-In the project's Used / Maybe / Not-Used taxonomy, the whole `rosaria2` package is **Maybe**
-(kept as a fallback). It is listed once in [Legacy Components](../internals/legacy-components.md);
-it is **not** documented elsewhere as part of the live system.
+Retained source is not a tested recovery path. See
+[Legacy components](../internals/legacy-components.md) and [rollback](../deployment/updates.md).

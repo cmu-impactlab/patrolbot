@@ -1,136 +1,145 @@
 ---
 title: Testing
-description: Offline Python and C++ regressions, separate native tests, and supervised hardware acceptance.
+description: Select portable robot tests, paired dashboard checks, native ROS fixtures and separate physical acceptance.
 ---
 
 # Testing
 
-Portable regression checks, native ROS/fake-SBC integration and supervised
-hardware acceptance are separate evidence levels. Passing offline tests does
-not establish that a feature is deployed or commissioned.
+Use a clean [workspace](workspace-setup.md) and record the suite, inputs,
+exit status, failures and skips separately. Start with the portable gate;
+native tests, patched-stack simulation and physical acceptance answer
+different questions.
 
 ## Portable regression runner
 
-In an isolated development environment, install `contracts/requirements-test.txt`,
-then run:
+<a id="unit-lint-tests"></a>
+
+From `patrolbot/`, no robot, ROS installation or daemon required:
 
 ```bash
-python -B docker/run-portable-review-tests.py
+.venv/bin/python contracts/validate_robot_tuning.py
+.venv/bin/python -B docker/run-portable-review-tests.py
 ```
 
-This is the offline CI entry point. It covers contracts, portable bridge/tuning,
-navigation safety, dock-manager policy, Docker helper units, reset/preflight
-helpers, localization diagnostics, status-report
-and patch-artifact checks, then all five ARIA-free hardware C++ binaries.
-Separate pytest processes isolate test-local ROS stubs; the runner places its
-own checkout first on `PYTHONPATH`.
-
-`--list` prints the selection without running it. Native ROS message/runtime
-tests, opt-in live-stack/Docker integration (including deployed-odometry tests)
-and ament lint templates are explicitly excluded **before collection**, even if
-ROS is installed. The runner disables inherited integration opt-ins; it does not
-start a ROS domain, container, robot connection or deployment. C++ failures stay
-failures, and each built binary runs independently so one failure cannot hide
-later checks. No safety expectation is relaxed to make a baseline green.
-
-The broader native and fake-SBC suites remain separate gates.
-
-The ROS test image treats rosdep failures as build failures: installation runs
-without `-r` and is followed by `rosdep check`, both with `--ignore-src` for the
-copied local package manifests. A successful hosted build had previously hidden
-an unresolved dock-manager dependency because `-r` continued after errors.
-`ament_python` is the exported build type; its setuptools build dependency is
-declared as `python3-setuptools`. Rosdep initialization runs only when its default
-sources file is absent, and initialization errors fail the build.
-
-## Unit / lint tests
-
-Each package carries the standard ament test templates:
-
-```bash
-cd ~/ros2_ws
-colcon test --packages-select patrolbot_bridge patrolbot-launch
-colcon test-result --verbose
-```
-
-| Package | Tests |
-|---|---|
-| `patrolbot_bridge` | `test_control_protocol.py`, `test_undock_protocol.py`, `test_safety_telemetry.py`, `test_fake_sbc_integration.py`, plus lint |
-| `patrolbot_dock_manager` | `test_contracts.py`, `test_manager_integration.py`, plus lint |
-| `patrolbot_navigation` | `test_safety_contract.py`, `test_safety_policy.py`, `test_joystick_policy.py`, `test_physical_calibration.py`, `test_collision_monitor_integration.py` |
-| `patrolbot_docking_plugins` | `test_charge_state.cpp` (gtest) |
-| `patrolbot-launch` | `test_copyright.py`, `test_flake8.py`, `test_pep257.py` |
-| `rosaria2` | `ament_lint_auto` / `ament_lint_common` |
-
-The fake-SBC and dock-manager integration suites are skipped unless `PATROLBOT_RUN_INTEGRATION=1` is set, because they
-create real rclpy nodes and must run in an isolated ROS domain:
-
-```bash
-PATROLBOT_RUN_INTEGRATION=1 colcon test \
-  --packages-select patrolbot_bridge patrolbot_dock_manager
-```
+The [runner](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/docker/run-portable-review-tests.py)
+separates Python groups to avoid colliding stubs, excludes native and
+live tests before collection, checks the warning-policy patch and runs
+six independent ARIA-free binaries. Inspect each group, including failures
+before the final binary. A bare repository-wide pytest run changes the scope.
+Keep tests that read Docker recipes in the portable checkout unless the
+native fixture explicitly includes those files. Check `contracts/test_native_build_sources.py`
+when the image copy list changes.
 
 ## SBC server tests
 
-The SBC has five suites; **none links ARIA**, so they build and run on a workstation:
+For a C++-only iteration from `patrolbot/`:
 
 ```bash
-cd hardware/patrolbot_hw_server
-make -B test        # protocol, undock, scan timing, LiDAR power, encoder capture
+make -C hardware/patrolbot_hw_server -B test
 ```
 
-`tests/undock_test.cpp` drives the dock observer and the undock controller through scripted
-hardware snapshots — a simulated base with configurable charge-release latency, charge
-re-assertion, wheel lock, motor drop-out, rear obstacles and bumper events. That covers the
-release-retry loop, no-motion detection, projected-displacement completion, cancellation,
-duplicate request IDs, the redock inhibition and restart behaviour without a robot.
+This exercises sonar telemetry, protocol, undock, scan timing, laser
+power and encoder capture. Unlike the portable runner, Make can stop at
+the first failure. The separate [ARIA test](../getting-started/building.md#sbc-server)
+requires the SDK. A simulated encoder is not evidence of traction.
 
-Because the pure modules are 32-bit-clean C++11, verify them against the target toolchain before
-deploying — ideally on the SBC itself, which is the only place g++ 5.4 exists:
+## Dashboard and paired contracts
+
+In `patrolbot-dashboard/` with the [offline kit](../getting-started/installation.md)
+and sibling robot test venv:
 
 ```bash
-g++ -m32 -Wall -Wextra -Wpedantic -O2 -std=c++11 -c protocol.cpp -o /tmp/protocol.o
-g++ -m32 -Wall -Wextra -Wpedantic -O2 -std=c++11 -c undock.cpp   -o /tmp/undock.o
+make test-server test-mock test-bridge
+PATROLBOT_CORE_REPO=../patrolbot make test-tuning-contract-parity \
+  TUNING_PY=../patrolbot/.venv/bin/python
+cmp contracts/web-teleop.json ../patrolbot/contracts/web-teleop.json
+server/.venv/bin/python scripts/verify_floor_maps.py --robot-root ../patrolbot
+server/.venv/bin/python scripts/smoke.py
 ```
+
+The parity tool checks five tuning JSON files, validator, tests and
+requirements. Web teleop and [maps](../deployment/floor-maps.md) have
+independent checks. Review optional NumPy, ROS and reset-isolation skips
+before claiming bridge coverage. The smoke script uses a test WebSocket
+client. Exercise [a real browser](../getting-started/quickstart.md) separately.
+
+From `patrolbot-dashboard/frontend/`:
+
+```bash
+npm test -- --run
+npm run build
+npm run check-bundle
+```
+
+## Validate a Nav2 patch
+
+For example, patch 0001 changes stale-warning cadence. From `patrolbot/`:
+
+```bash
+python3 docker/nav2-patches/test_patch_artifact.py
+out=$(mktemp -d)
+g++ -std=c++11 -Wall -Wextra -Werror -pedantic \
+  docker/nav2-patches/test_stale_warning_policy.cpp \
+  -Idocker/nav2-patches/nav2_costmap_2d/src -o "$out/policy"
+"$out/policy"
+```
+
+Check the first warning, repeated stale observations and recovery.
+The helper test and hunk check do not establish the running costmap's
+freshness. Apply the **whole** [ordered series](../deployment/docker.md#nav2-overlay)
+to a fresh upstream tree. Review the resulting diff, including offsets and
+fuzz; rebuild the relevant overlay. Use `docker/tests/integration_scan_outage_soak.py`
+for the outage path, or `integration_amcl_seed_ack.py` and
+`integration_amcl_seed_scan_barrier.py` in the same directory for seed
+changes. Review each fixture's isolation and image requirements first.
+Retire a patch only after its replacement passes the same consumer and
+failure cases. An accelerated test is not a wall-clock soak.
+
+## Native ROS functional gate
+
+From `patrolbot/` on a disposable builder, package access needed for build:
+
+```bash
+docker build -f docker/Dockerfile.ros-tests -t patrolbot-ros-tests:review .
+docker run --rm --network=none --ipc=private --cap-drop=ALL \
+  --security-opt=no-new-privileges --user 65534:65534 --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,size=512m --env HOME=/tmp \
+  patrolbot-ros-tests:review
+```
+
+For retained evidence follow the [native workflow](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/.github/workflows/native-test-image.yml):
+mount only an empty results directory writable by 65534 at `/evidence` and
+set `PATROLBOT_TEST_EVIDENCE=/evidence`. Otherwise evidence under `/tmp`
+disappears on exit. `run-ros-tests.sh` selects domain 101, local discovery
+and integration flags. `native_ci_gate.py` checks inventory, required tests,
+setup through teardown, skips and surviving processes. The full gate permits
+no skips; the three excluded lint files are separate checks. See
+[fixture cleanup](native-fixture-cleanup.md).
+
+<a id="what-is-not-covered"></a>
+<a id="suggested-additions-future"></a>
+
+This gate tests fake peers and installed ROS components. Use the separate
+[floor validation image](../deployment/floor-maps.md#reproducible-offline-checks)
+for map transactions. Neither image is a release candidate.
 
 ## Supervised resilience acceptance
 
-Historical self-healing checks deliberately broke the link on the live robot
-and observed recovery. They are not acceptance evidence for the current checkout.
-Re-running this matrix requires a separately authorized, supervised hardware
-session after changes near the bridge/SBC/lifecycle seam; the offline runner
-does not execute any of it.
+<a id="resilience-tests-the-important-ones"></a>
 
-| Scenario | How | Expected |
-|---|---|---|
-| **SBC freeze** | `SIGSTOP` the SBC server | Bridge logs "SBC telemetry timed out. Reconnecting…" within 3 s; on `SIGCONT`, `/odom` `/scan` resume at ~25 Hz |
-| **Pi/bridge freeze** | `SIGSTOP` the bridge | SBC logs "Pi unresponsive (send stalled)…"; on resume, server re-accepts |
-| **Reconnect TF skew** | repeat a ~12 s bridge freeze | Nav stays active, `NRestarts` stays 0, only graceful "Message Filter dropping message" INFO logs (this is what `base_shift_correction: False` fixed) |
-| **Nav node/container crash** | kill `nav2_container` | Launch tears down → Docker restarts the Pi 5 service container with a fresh launch |
-| **Service autostart** | reboot Pi 5 / SBC | Docker and the lingered SBC service restore the runtime |
+**Physical review only.** Separate from every command above. Require
+an authorized local safety lead, independent means of stopping, a controlled
+area and a recorded recovery plan. Start with the actual installation
+and [stationary evidence](../deployment/robot-deployment.md#deployment-verification).
 
-```bash
-# Observe during a test
-ssh robot-pi2 'cd /home/ubuntu/patrolbot-repo && ./docker/status.sh'
-ssh robot-pi2 'docker logs --tail 100 patrolbot-navigation'
-```
+| Review | Evidence needed before acceptance |
+|---|---|
+| Electrical and contact | Physical emergency stop, power state, mapping of each panel, charge sensing and release under supervision |
+| Sensing and motion | Measured footprints and blind zones, encoder fidelity, rear coverage, stopping distances and loss-of-command behavior |
+| Navigation | Fresh pose and scan alignment on each map, holds through interruption, cancellation and restart; no unintended resume |
+| Dock | Release, re-latch, travel, turn, final motor state and fault recovery for each departure owner |
+| Dashboard | Real identity, permission refusals, session replacement, delivery loss, command outcome reconciliation and durable restore |
 
-## What is **not** covered
-
-- Portable units do not replace the separate native closed-loop/fake-hardware
-  navigation tests or supervised hardware navigation acceptance.
-- The undock hardware profile (rear-sonar indices, E-stop semantics, fault masks) cannot be
-  measured offline. Until `patrolbot_commission_probe` supplies them, a production undock is
-  refused by design.
-- Encoder fidelity on the charging plates, and the causal ordering of motor stopping during a
-  charge re-latch, need a supervised physical session.
-
-## Suggested additions (future)
-
-If you invest in test infrastructure, the highest-value targets, in order:
-
-1. Extend existing protocol/odometry tests with additional malformed-input cases.
-2. Add supervised evidence capture for the freeze/resume resilience matrix.
-
-See [Profiling](profiling.md) for performance measurement and [Debugging](debugging.md) for the
-diagnostic tooling these tests rely on.
+Stop on contradictory or unknown state. A validation-mode departure can
+[exceed its initial request](../internals/state-machines.md#interpreting-the-reverse-trace).
+Neither a reset nor a timeout proves rest.

@@ -1,103 +1,54 @@
 ---
 title: patrolbot_navigation
-description: The Nav2 autonomy package — bringup launch, occupancy maps, Nav2 parameters, joystick teleop, and the laser static TF. Internal structure and the large-map handling.
+description: Navigation package sources, launch consumers, policy dependencies and diagnostic boundaries.
 ---
 
 # patrolbot_navigation
 
-The autonomy package: Nav2 bringup, the occupancy maps, the full Nav2 parameter set, the joystick
-teleop node, and the laser static transform.
+<a id="purpose"></a>
+<a id="dependencies"></a>
+<a id="example-usage"></a>
 
-| | |
+This package installs configuration and launch files for Nav2 **and** Python
+programs used outside the Nav2 process. In `ros2_ws/src/patrolbot_navigation/`,
+start with `CMakeLists.txt` for installed programs and the
+[launch map](../ros2/launch-system.md) for what actually runs.
+
+<a id="package-layout"></a>
+<a id="public-interfaces"></a>
+<a id="internal-architecture"></a>
+
+| Package path | Consumer |
 |---|---|
-| **Deploys to** | **Raspberry Pi** |
-| **Build type** | `ament_cmake` |
-| **Maintainer** | Yousef Hussein (`yousefh@andrew.cmu.edu`), MIT license |
-| **Entry launch** | `bringup.launch.py` (`ros2 launch patrolbot_navigation bringup.launch.py`) |
-| **Versioning** | part of the PatrolBot monorepo |
+| `launch/manual_control.launch.py` | Mobile-base bringup includes joystick, feedback and watchdog. All four processes are outside `nav2_container`. |
+| `scripts/patrolbot_joy_teleop.py`, `joystick_policy.py` | Manual activity, takeover cancellation and priority-8 input; [controller details](../devices/interfaces.md) |
+| `scripts/patrolbot_safety_watchdog.py`, `safety_policy.py` | Protective zero on priority 10; [watchdog limits](../safety/safety-chain.md) |
+| `launch/bringup.launch.py` | Static laser TF, dock manager, localization and delayed navigation includes |
+| `maps/catalog.json` and `maps/` | Map identity, occupancy data and geometry shared with bridge and dashboard |
+| `config/nav2_params.yaml` | AMCL, planners, controller, costmaps, monitor, manual components and dock manager. A parameter section alone does not instantiate a node. |
+| `config/behavior_trees/` | Single-goal and through-poses navigation policies |
 
-## Purpose
+If a goal is accepted but motion never starts, distinguish an inactive controller
+from a stale costmap, a mux hold and a final drive rejection. Compare the
+[action lifecycle](../ros2/actions.md) with [actual topic flow](../ros2/topics.md).
+The installed overlay, plugin versions, map identity and active parameter
+sources determine whether this configuration can run as written.
 
-Stand up the complete Nav2 stack tuned for this Pi and this base — localization against a known
-map, global planning, local control, obstacle avoidance — plus the manual-override joystick path
-and the laser frame transform.
+<a id="the-map-and-the-large-map-decisions"></a>
 
-## Dependencies
+## Obstacles in a changing building
 
-`nav2_bringup`, `nav2_msgs`, `joy`, `twist_mux`, `rclpy`,
-`geometry_msgs`, `sensor_msgs`, `launch`, `launch_ros`.
+| Layer | Inputs and source settings | What can go wrong |
+|---|---|---|
+| Global costmap in `map` | Static map, scan obstacle layer and inflation. Configured 1 Hz updates. | A recent cart or pedestrian can be absent from the current route. Map geometry or origin mismatch displaces every obstacle. |
+| Local costmap in `odom` | Rolling 3 × 3 m window, 0.1 m cells, scan obstacles and inflation, 5 Hz updates. | Bad local transforms, stale scans or delayed updates can stall following even if the global plan is valid. |
+| Both inflation layers | Radius 0.40 m, scaling factor 3.0 in the source YAML. | Tight clearances depend on footprint and localization uncertainty. Cost is not measured stopping distance. |
+| Velocity filtering | Direction-selected stop polygons use forward scan and rear sonar after smoothing. | Sparse objects can miss point thresholds. Neither costmap uses sonar. Manual commands bypass these polygons. |
 
-## Package layout
+<a id="where-to-read-more"></a>
 
-| Path | Role |
-|---|---|
-| `launch/bringup.launch.py` | Top-level launch — container, staged localization/navigation, joy, safety, dock manager, laser TF |
-| `launch/patrolbot_localization_launch.py` | Patched nav2_bringup localization (`bond_timeout: 0.0`) |
-| `launch/patrolbot_navigation_launch.py` | Patched nav2_bringup navigation (`bond_timeout: 0.0`) |
-| `config/nav2_params.yaml` | Full Nav2 parameter set ([Parameters](../ros2/parameters.md)) |
-| `maps/second_map.{yaml,pgm}` | **Active catalog Floor 2**, default when no selection exists — 3192×2205 @ 0.075 m/px, origin `[-1,-1,0]` |
-| `maps/cmuq_1st_floor.{yaml,pgm}` | **Active catalog Floor 1**, selectable through the coordinated map/localization path; not dead data |
-| `scripts/patrolbot_joy_teleop.py` | Xinput joystick teleop node |
-| `scripts/patrolbot_safety_watchdog.py` | priority-10 telemetry/power/fault/E-stop hold |
-| `scripts/lms200_sanitizer.py` | `/bad_scan → /good_scan` header fixer — **not in active launch** |
-| `rviz/patrolbot_nav.rviz` | operator RViz layout |
-
-## Public interfaces
-
-Launches the Nav2 nodes (see [Nodes → Nav2](../ros2/nodes.md#nav2-composed-in-nav2_container)) plus:
-
-| Node | Interface |
-|---|---|
-| `joy_node` | pub `/joy` |
-| `patrolbot_joy_teleop` | sub `/joy`; pub `/cmd_vel_joy → input/joy` |
-| `patrolbot_safety_watchdog` | sub scan/odom/battery/base state; pub priority-10 zero hold |
-| `patrolbot_dock_manager` | pub dock readiness; dock-pose service; fail-closed guarded-undock action |
-| `laser_static_tf` | TF `base_link→laser_frame` (`roll=π`) |
-
-## Internal architecture
-
-The launch is hand-built rather than delegating to `nav2_bringup` so it can apply three Pi-specific
-necessities — single-container composition, `bond_timeout: 0.0`, and staged startup. The reasoning
-is detailed on [Software Architecture](../architecture/software-architecture.md#the-composed-nav2_container-and-why-composition-is-mandatory)
-and [Launch System](../ros2/launch-system.md#navigation-launch-patrolbot_navigationlaunchbringuplaunchpy).
-
-```mermaid
-flowchart TB
-    B["bringup.launch.py"] --> C["nav2_container"]
-    B --> L["localization (immediate)"]
-    L -->|"+20 s"| N["navigation"]
-    B --> J["joy + teleop"]
-    B --> S["safety watchdog + dock manager"]
-    B --> T["laser_static_tf"]
-    C -. "OnProcessExit → Shutdown" .-> SD["Docker restarts Pi 5 service container"]
-```
-
-### The map and the large-map decisions
-
-The active `second_map` is **3192×2205 @ 0.075 m/px** with origin `[-1,-1,0]`. Its scale was
-operator-confirmed against the laser overlay and should not be changed casually. To make the large
-map work on the Pi:
-
-- `global_costmap resolution` stays at 0.2 for planning speed; `local_costmap` stays at 0.1 for fine
-  close-range avoidance.
-- `MAGICK_THREAD_LIMIT=1`, `OMP_NUM_THREADS=1` to avoid OOM on image decode.
-- `bond_timeout: 0.0` so map inflation doesn't starve the lifecycle bond.
-
-If replacing the map, preserve the confirmed scale unless the new map is operator-verified against
-real walls through a reviewed visualization path.
-
-## Example usage
-
-```bash
-ros2 launch patrolbot_navigation bringup.launch.py
-ssh robot-pi2 'docker logs --tail 100 patrolbot-navigation'
-
-# Tune teleop limits at runtime
-ros2 run patrolbot_navigation patrolbot_joy_teleop.py --ros-args -p max_linear:=0.3
-```
-
-## Where to read more
-
-- Parameters: [ROS 2 → Parameters](../ros2/parameters.md)
-- Launch internals: [ROS 2 → Launch System](../ros2/launch-system.md)
-- Startup timeline: [Internals → Startup Sequence](../internals/startup-sequence.md)
+A moving person can obscure fixed features used by AMCL. A low curb or
+overhanging obstacle may never intersect the laser plane. Repeated clearing
+can erase recent observations without removing the physical obstruction.
+Compare the scan, transforms, costmap update times, action feedback and selected
+velocity for the same interval. See [goal execution and recovery](../internals/state-machines.md#navigate-and-stop).

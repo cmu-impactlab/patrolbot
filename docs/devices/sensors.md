@@ -1,159 +1,132 @@
 ---
-title: Sensors
-description: PatrolBot's sensors — the SICK LMS-200 laser, the rear sonar sensors, and the battery monitor — with connection, protocol, ROS interface, rates, calibration, and failure conditions.
+title: Sensors and odometry
+description: From ARIA acquisition through freshness checks, odometry validation and publication of laser, sonar and battery data.
 ---
 
-# Sensors
+# Sensors and odometry
 
-All sensing hardware is wired to the **SBC** and reaches ROS 2 only through the bridge's TCP
-stream (see [Communication Architecture](../architecture/communication-architecture.md)). Each
-sensor below lists its host, connection, ROS interface, rate, calibration, and failure modes.
+<a id="sensors"></a>
+<a id="sensor-data-path-summary"></a>
+
+The [hardware evidence](../architecture/hardware-architecture.md) distinguishes
+vendor design, configuration and dated readings. Here the question is whether
+a **particular observation** can update ROS. The SBC reads ARIA; on the Pi,
+`patrolbot_bridge` separates socket receipt from navigation and auxiliary
+publication. The newest queued line can replace an older one.
 
 ## SICK LMS-200 laser
 
-The primary perception sensor: localization and obstacle avoidance both depend on it.
+The [guide, §6.7, p. 32](../reference/hardware-manuals.md#guide) describes
+the original scanner options. The following filters belong to this implementation.
 
-| Field | Value |
-|---|---|
-| **Hardware** | SICK LMS-200 planar laser scanner |
-| **Host machine** | **SBC** |
-| **Connection** | `/dev/ttyS2` @ 38400 baud, read by ARIA `ArLaserConnector` |
-| **Protocol (to ROS)** | SBC parses ARIA ranges → `LASER:r1,...,rN` text line → bridge → `/scan` |
-| **ROS topic** | `/scan` (`sensor_msgs/LaserScan`), frame `laser_frame` |
-| **Field of view** | 180° forward: `angle_min = -π/2`, `angle_max = +π/2` |
-| **Beam count** | **181 beams at exactly 1.0°** — ARIA's `lms2xx` defaults |
-| **Range** | `range_min = 0.25 m`, `range_max = 8.0 m` |
-| **Update rate** | ~20 Hz |
+`hardware/patrolbot_hw_server/patrolbot_server.cpp` reads the latest available
+scan through ARIA. It sends metres and elapsed acquisition age, not the SBC
+wall clock. Missing or old data can yield an empty `LASER` field with age −1.
+The serial scanner session can fail independently of the base session.
 
-!!! danger "`LaserStartDegrees -55` / `LaserEndDegrees 55` do **not** describe this laser"
-    `patrolbot-sh.p` contains two laser sections, and the constrained ±55° / 1.0° angles belong
-    to **`Section Laser 2 parameters`** — `LaserType urg` on `COM5` with
-    `LaserAutoConnect false`, the low URG-04LX that has never connected on this robot
-    (PB-AUDIT-005). The SICK is **`Section Laser parameters`** (Laser_1): `LaserType lms2xx`,
-    `COM3`, `LaserAutoConnect true`, and its `LaserStartDegrees`, `LaserEndDegrees` and
-    `LaserIncrement` are all **blank**, so ARIA's `lms2xx` defaults apply — `"180"` degrees and
-    `"one"` degree increment, i.e. 181 beams spanning −90°…+90°.
+```mermaid
+flowchart TD
+    L["LASER field with ranges"] --> A{"Age field?"}
+    A -->|absent on older peer| Legacy["Arrival estimate only"]
+    A -->|present| V{"One valid age plus queue delay at most 500 ms?"}
+    V -->|no| Drop["Skip scan"]
+    V -->|yes| S["Estimate acquisition stamp on Pi"]
+    Legacy --> F["Filter normal ranges"]
+    S --> F
+    F --> P["LaserScan in laser_frame"]
+```
 
-    Reading the wrong section produces a very convincing false diagnosis: that the bridge
-    stretches 111 beams across 180° and hands AMCL walls at wrong bearings. It does not. This
-    misreading has already been made once, on 2026-08-21, from a repo copy of `patrolbot-sh.p`
-    that had been head-truncated so only the Laser_2 block was visible. The full file has since
-    been restored.
+`scan_timing.py` distinguishes absent metadata from malformed, duplicate or
+negative ages. The latter are rejected. The age estimate omits unknown network
+transit. A new publication timestamp cannot turn an old range into a fresh one.
+On `/scan`, nonfinite readings and values **below 0.10 m** become infinity.
+`range_max` is 8 m, the angular span is −π/2 to +π/2 and `scan_time` is 0.05 s
+metadata. None of these certifies obstacle coverage. The configured static roll
+corrects the flipped scanner; verify lateral alignment against known objects.
 
-    Live confirmation, `diagnostics/session1/oneshot/_scan.yaml`: `angle_increment` reads
-    `0.01745329238474369` rad = 0.99999999°. The bridge computes `angle_increment` as
-    `π/(N−1)`, so that header is only reachable at `N = 181`.
+### Laser power and loss
 
-### Calibration / mounting
+<a id="failure-conditions"></a>
 
-- **Position:** `base_link → laser_frame` static TF at `x = 0.037 m` (ARIA `LaserX`), `z = 0.2 m`.
-- **Orientation:** the SICK is mounted **flipped** (`LaserFlipped=true` in `patrolbot-sh.p`) and
-  ARIA returns readings in flipped order, so the scan arrives mirrored left↔right. The live launch
-  corrects this with **`roll = π`** about the forward axis (front stays front; left/right swap is
-  undone).
-- **Footprint-clearance cutoff:** the bridge forces any return `< 0.25 m` to `+inf`. Do not raise
-  this much higher; nearby real obstacles can appear in the 0.25-0.40 m range.
-- **`LaserIgnore` does nothing.** Laser_1 carries `LaserIgnore -76--72 72-76`, which reads like
-  the self-occlusion at the robot's own frame is already suppressed at the ARIA level. It is
-  not. `ArLaser::laserProcessReadings` only calls `setIgnoreThisReading(true)` — the reading
-  stays in the list with its real range — and `patrolbot_server.cpp` iterates
-  `laser->getRawReadings()` emitting **every** range without ever consulting
-  `getIgnoreThisReading()`. Those beams reach `/scan` intact. The bridge's `SCAN_RANGE_MIN`
-  cutoff above is what actually suppresses them, which is why its comment names the same
-  ~−75° grazing angle. Changing `LaserIgnore` in `patrolbot-sh.p` will not change `/scan`.
-
-!!! success "Orientation confirmed"
-    `roll = π` is the correct static TF for the flipped SICK mount. It is consistent with
-    `LaserFlipped=true` in `patrolbot-sh.p`; older `yaw = π` notes are stale.
-
-!!! danger "The scan geometry is two errors that cancel — never fix one half alone"
-    The chain is load-bearing and easy to break by "cleaning up" either end:
-
-    1. `LaserFlipped=true` makes ARIA negate both its offset and its increment
-       (`ArLMS2xx::laserCheckParams`), so the loop in `ArLMS2xx` walks
-       `atDeg = +90, +89, … −90`. **`getRawReadings()` therefore returns the sweep
-       left-to-right, index 0 = +90°.**
-    2. The SBC sends **ranges only** — ARIA's per-reading angles are discarded on the wire.
-    3. The bridge assigns index 0 to `angle_min = −90°`, which **mirrors the scan**.
-    4. The `roll = π` static TF **mirrors it back**.
-
-    Net result is correct, and the robot's walls line up. But there is no single place that is
-    "right": step 3 is wrong, step 4 compensates. Anyone who makes the bridge honour ARIA's
-    angle order, or sets `LaserFlipped false`, or drops the roll to match a physical
-    measurement, will silently mirror every scan the robot takes — which localizes plausibly in
-    a symmetric corridor and catastrophically everywhere else.
-
-    This also applies to the un-deployed rosaria2 work in issue #34, which records a conflicting
-    mount pose of `x = -0.422, yaw = -20.22°`. That is **not** what runs today; the live static
-    TF reads back `x = 0.037, y = 0, z = 0.2, roll = π`. Reconcile the two before deploying it.
-
-### Failure conditions
-
-| Condition | Symptom | Handling |
-|---|---|---|
-| Laser unplugged / SBC can't open `/dev/ttyS2` | `LASER:` field empty or absent | bridge publishes no/short `/scan`; costmaps clear, AMCL can't update → `map→odom` stops |
-| SBC link unavailable | no `/scan` at all | bridge reconnects every 3 s; resumes on return |
-| Scan appears mirrored in RViz | walls on wrong side | re-check `LaserFlipped` and the `roll=π` static TF |
-| Phantom obstacle hugging the robot | nav refuses to move | check `SCAN_RANGE_MIN`; inspect `/scan` inside `patrolbot-bridge` |
+`lidar_power.hpp` and `lidar_state.py` distinguish support, requested power and
+fresh readings. The controller chord is consumed once until released; the web
+path calls the same `/patrolbot/set_lidar_power` service. Power control needs a
+commissioned capability and [idle, fresh state](../safety/safety-chain.md#command-by-state).
+OFF records a command, not an electrical measurement. ON enters `STARTING`;
+the SBC attempts serial reconnection asynchronously at intervals of at least
+5 s when allowed. Without a fresh scan within 60 s it can reach `FAULT`.
+The bridge requires ready state and recent acquisition, with no pending power
+change or hold. Restored ranges alone need not restore localization.
 
 ## Sonar
 
-| Field | Value |
+Compare [guide §6.6, p. 32 and §8.2, p. 54](../reference/hardware-manuals.md#guide)
+with the [model file](../reference/hardware-manuals.md#aria) and the selected
+departure channels below.
+
+| Stage | Decision |
 |---|---|
-| **Hardware** | 4 rear-facing sonar sensors on the Pioneer base |
-| **Host machine** | **SBC** (read by ARIA; enabled at startup via `robot.enableSonar()`) |
-| **Connection** | base bus → ARIA → `AUX:SONAR=x,y;...` text line |
-| **ROS topic** | `/sonar` (`sensor_msgs/PointCloud2`), frame `base_link` |
-| **Update rate** | ~4–5 Hz (every 5th nav frame) |
-| **Calibration** | geometry from ARIA `patrolbot-sh.p`; the SBC computes each valid echo as a point in `base_link` |
+| Configuration | `hardware/patrolbot_hw_server/undock_profile.conf` selects rear indices **11, 12, 13** based on the 2026-07-29 capture. The 16 ARIA slots and the manufacturer's four rear units answer different questions. Rear-right coverage was incomplete. |
+| Acquisition | `sonar_telemetry.hpp` checks every required index, timestamp and finite positive range. The profile allows up to 500 ms. A missing or invalid channel invalidates the group: no `SONAR` field and age −1. |
+| Projection | Fresh ranges at least 4335 mm count as acquisitions but contribute no echo point. Otherwise add the sensor origin to range times its direction, then convert mm to m. The oldest required reading determines reported group age. |
+| ROS | `sonar_timing.py` requires one data field and one valid age including local delay. The bridge publishes `/sonar` as `PointCloud2` in `base_link`. A fresh empty cloud differs from no fresh message. Neither proves rear clearance. |
 
-The sonar does **not** feed the costmaps — path planning is laser-only. It is, however, the
-observation source for the collision monitor's `rear_velocity_stop` polygon, so a single sonar
-return (`min_points: 1`) halts reverse motion. Sonar can stop the robot; it cannot shape a path.
-The ARIA param file defines a generic 16-position ring, but the robot physically has 4 rear sensors
-and the 12 unpopulated entries sit at max range. The SBC publishes only valid echoes
-(`getRange() < 4335 mm`), so `/sonar` width is the live detection count, often 0-2.
+Collision Monitor uses these points for automatic motion. Sonar is not a costmap
+source. During exclusive reverse the SBC evaluates rear sensing itself; the
+profile's 0.20 m near-field floor and 0.25 m rear stop distance are not laser
+filters. Validate sensor mapping, no-echo behavior and swept coverage physically.
 
-**Failure conditions:** a malformed `SONAR` section is dropped in isolation (the `AUX` line is
-parsed section-by-section), so a sonar glitch never disturbs `/scan` or `/odom`. If the base does
-not report sonar, `/sonar` simply stops; nothing else is affected.
+## Wheel motion, gyro and odometry
+
+See [guide Ch. 9, pp. 57–60 and 72–73](../reference/hardware-manuals.md#guide)
+for SIP fields and heading correction modes.
+
+1. The embedded **µARCS** firmware (the name used in this PatrolBot guide and
+   source) counts wheel encoder motion, controls velocity and can fuse an analog
+   gyro into the pose reported by a server information packet (SIP). The
+   [August readback](../architecture/hardware-architecture.md#what-is-known-about-this-base)
+   is not an independent measurement of fusion or an IMU topic.
+2. ARIA supplies pose and velocities. The SBC converts mm and degrees into
+   SI units. The raw encoder pose used for departure progress and optional
+   wheel diagnostics are separate from the ordinary navigation pose.
+   `sip_odometry.hpp` carries controller sample timing; a socket read is not
+   a new controller measurement.
+3. `odom_epoch.py` checks session and origin. `odom_validation.py` checks
+   source order, age, repeats, conflicting samples, finiteness, linear and
+   angular speed, displacement and wrapped heading changes. Defaults in
+   `config/bridge_params.yaml` include 0.30 m/s, 1.20 rad/s and expected
+   period 0.05 s. A repeat cannot renew stale odometry. A usable scan may
+   still publish when an odometry sample is rejected.
+4. `odom_covariance.py` accumulates bounded pose uncertainty from displacement
+   and yaw with separate twist noise. Accepted `/odom` samples populate history
+   used to compare pose estimates. The bridge broadcasts `odom → base_link`
+   immediately on recovery and on a **50 Hz timer** while fresh (default
+   timeout 0.5 s). A timer tick is not an encoder sample.
+
+The [other TF edges](../architecture/software-architecture.md#the-tf-tree) are
+owned by AMCL and the navigation launch. A socket reconnect with the same
+origin is different from a server restart with a new origin. In the latter
+case the old alignment cannot be assumed valid. Inspect epoch, generation,
+recovery stage and accepted seed in `/patrolbot/base_state`.
 
 ## Battery
 
-| Field | Value |
-|---|---|
-| **Hardware** | Pioneer base battery (no true state-of-charge sensor) |
-| **Host machine** | **SBC** (ARIA battery readings) |
-| **Connection** | base bus → ARIA → `AUX:BATT=volt,soc,chargeState,temp` |
-| **ROS topic** | `/battery` (`sensor_msgs/BatteryState`) |
-| **Update rate** | ~4–5 Hz |
+See [PTLB p. 1, Batteries](../reference/hardware-manuals.md#ptlb) for nominal
+ratings and [guide §6.3](../reference/hardware-manuals.md#guide) for charging.
 
-Field mapping in the bridge:
+The auxiliary `BATT` section carries voltage, state of charge (negative when
+unavailable), controller charge code and temperature. The bridge records
+`DOCK` before evaluating battery status, even though it appears later in the
+frame. `/battery` and `/diagnostics` are interpreted outputs, not independent
+contact switches. Compare them with [typed base state](controllers.md).
 
-- `voltage` — `getRealBatteryVoltageNow()`; **the meaningful field.**
-- `percentage` — `NaN` if the base reports no state-of-charge (`soc = -1`), which is the case here.
-- `power_supply_status` — raw ARIA charge state is interpreted only through the fresh SBC dock
-  observer: `CHARGING` for positive raw charge in `DOCKED_CONFIRMED`, `NOT_CHARGING` for raw
-  zero while docked, `DISCHARGING` in `DEPARTING` or `CLEAR_CONFIRMED`, and `UNKNOWN` when the
-  observer is stale or faulted. Raw state `2`/`3` can re-latch after physical departure.
-- `temperature` — `NaN` if unavailable.
+## Evidence and verification
 
-**Failure conditions:** treat `percentage` as unavailable on this base — monitor `voltage`. A
-malformed `BATT` section drops only `/battery`.
+<a id="calibration-mounting"></a>
 
-## Sensor data path (summary)
-
-```mermaid
-flowchart LR
-    L["SICK LMS-200\n/dev/ttyS2"] -->|ARIA| S["SBC server"]
-    SO["sonar ring"] -->|ARIA| S
-    B["battery"] -->|ARIA| S
-    S -->|"LASER:"| BR["bridge"]
-    S -->|"AUX:SONAR/BATT"| BR
-    BR -->|/scan| NAV["AMCL + costmaps"]
-    BR -->|/sonar| RV["RViz"]
-    BR -->|/battery| MON["monitoring"]
-```
-
-See [Controllers](controllers.md) for the base status/diagnostics path and
-[Actuators](actuators.md) for the drive side.
+Python module names above resolve under `ros2_ws/src/patrolbot_bridge/patrolbot_bridge/`;
+the parameter file and `test/` are in the parent package. Start with
+`bridge_node.py` and compare `hardware/patrolbot_hw_server/scan_timing.hpp`,
+`sonar_telemetry.hpp` and `sip_odometry.hpp`. Check the robot's actual sample
+ages, packet repeats, acquisition gaps, encoder scale, drift, covariance and
+TF alignment. Nominal cadence cannot establish transport latency or calibration.

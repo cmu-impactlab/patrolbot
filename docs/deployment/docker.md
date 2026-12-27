@@ -1,154 +1,160 @@
 ---
-title: Docker Deployment
-description: Build, deploy, inspect, and roll back the Dockerized Raspberry Pi 5 stack.
+title: Docker builds and image selection
+description: Inspect Compose inputs, image dependencies, the ordered Nav2 patch series and the separate web bridge build.
 ---
 
-# Docker Deployment
+# Docker builds and image selection
 
-The Raspberry Pi 5 (`robot-pi2`, hostname `patrolbot-rpi5`) is the main driver and
-runs the three active ROS 2 services from this monorepo. On 2026-07-22 all three
-containers were healthy at image `patrolbot:git-b98090a7796d`; the image revision,
-embedded source digest, image label, and deployed tree matched. The dedicated SBC
-socket and fresh stationary telemetry were also verified live.
+<a id="docker-deployment"></a>
 
-## Services
+Run build examples in a clean, disposable **builder** from the stated
+repository root. They need package and base-image access unless all inputs
+are staged. No deployment credentials or device access are needed.
+Record base image IDs, platform, package versions and logs. A pinned
+checkout alone does not freeze package repositories.
 
-| Service | Container | Role |
-|---|---|---|
-| `bringup` | `patrolbot-bringup` | `twist_mux` + final velocity smoother |
-| `bridge` | `patrolbot-bridge` | TCP client to `10.0.0.1:7272` |
-| `navigation` | `patrolbot-navigation` | Nav2 + joystick + safety watchdog + static TF |
+## Validate Compose without starting services
 
-All services share one image, host networking, `ROS_DOMAIN_ID=0`, Fast DDS, and
-one discovery policy defined at the top of `docker/docker-compose.yml`:
-
-```yaml
-x-patrolbot-config:
-  ros_discovery_range: &ros_discovery_range LOCALHOST
-```
-
-`LOCALHOST` confines DDS discovery to the Pi. Every ROS service, including the
-web bridge, references the same YAML anchor.
-Source is bind-mounted read-only from `PATROLBOT_ROOT`. The legacy `rosaria2`
-package is versioned but deliberately excluded from the image.
-
-## Relationship to the old ROS 1 Docker layout
-
-The deprecated `~/Projects/repos/tamuq-patrolbot` ROS 1 stack is a useful
-architectural ancestor, not a literal template. The part worth preserving is the
-role split: separate long-running services for hardware/bridge, bringup, teleop,
-and navigation, all using host networking so ROS discovery and device-facing
-processes behave like native services.
-
-The ROS 2 Pi 5 stack intentionally modernizes that shape:
-
-- no ROS 1 `roscore`;
-- no source cloning during image builds — the monorepo is the source of truth;
-- no broad `privileged: true` or whole-`/dev` mounts;
-- immutable image tags/revisions for rollback;
-- Docker health checks plus a separate readiness/status command so a temporarily
-  unavailable hardware endpoint is reported as degraded instead of forcing restart loops.
-
-## Build and run
-
-Software-reset integration is included in the standard Compose definition, not
-an extra overlay. Provision/verify the host supervisor and dedicated reset group
-using `docker/system-reset/README.md`, then set `PATROLBOT_RESET_GID` to that
-group's numeric ID. Configuration refuses a missing GID; web-bridge startup
-refuses a missing runtime directory rather than creating an empty socket mount.
-Every normal recreation retains the socket, read-only bind and group access.
-Availability is still derived from a live supervisor status reply; installation
-or a source merge never runs a reset or enables motors.
+From `patrolbot/`, the [portable CI workflow](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/.github/workflows/robot-tuning-contract.yml)
+uses placeholders for interpolation only:
 
 ```bash
-cd ~/patrolbot-repo/docker
-cp .env.example .env
-# Set PATROLBOT_IMAGE to a unique tag and PATROLBOT_REVISION to the Git SHA.
-# Also set PATROLBOT_RESET_GID from `getent group patrolbot-reset`.
-docker compose config
-docker compose build navigation
-docker compose up -d
-docker compose ps
+PATROLBOT_IMAGE=patrolbot:ci-only PATROLBOT_REVISION=ci-only \
+  PATROLBOT_RESET_GID=65532 docker compose -f docker/docker-compose.yml \
+  --profile web-bridge config --quiet
 ```
 
-If running Compose from the repository root instead of `~/patrolbot-repo/docker`,
-pass the env file explicitly:
+<a id="health-and-readiness"></a>
+
+This does not check image existence, bind mounts, credentials or running
+services. The numeric group here is **not** an installation value.
+
+## Build the Pi base
+
+<a id="relationship-to-the-old-ros-1-docker-layout"></a>
+<a id="build-and-run"></a>
+
+From the robot root, in one Bash session, check `git status --short` first.
+Use a fresh tag per build and stop on any nonzero exit.
 
 ```bash
-docker compose --env-file docker/.env -f docker/docker-compose.yml config
+rev=$(git rev-parse HEAD)
+src=$(bash docker/source-tree-digest.sh)
+base="patrolbot:base-${rev:0:12}"
+docker build -f docker/Dockerfile -t "$base" \
+  --build-arg PATROLBOT_REVISION="$rev" \
+  --build-arg PATROLBOT_SOURCE_SHA256="$src" .
 ```
 
-Only the `navigation` service declares the build because all three services
-share the same immutable image tag. The build context is the repository root.
-Existing launch, parameter, map, and script files can be tuned through the bind
-mounts and applied with a targeted restart. Adding files requires rebuilding the
-image.
+The [base recipe](../getting-started/building.md#ros-2-jazzy-workspace)
+installs Jazzy dependencies and builds six packages in `/opt/patrolbot_ws`.
+It copies contracts and hardware source as fixtures. The digest covers those
+inputs and selected packages with exclusions, not the Dockerfiles, Nav2 patches
+or dashboard. A supplied digest is recomputed during the build. Compose
+`build navigation` selects **this base**, not the following overlay.
+Do not use it to overwrite a reviewed patched tag.
 
-## Health and readiness
+## Nav2 overlay
+
+The [scoped recipe](https://github.com/cmu-impactlab/patrolbot/blob/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/docker/Dockerfile.nav2-fixes)
+requires installed Jazzy AMCL and costmap packages with upstream version
+**1.3.12**. Verify both on the chosen base. The moving ROS package index
+can produce a newer version. Treat a mismatch as a blocked build.
+
+**Check the archive.** Use the recipe's `ADD` URL and literal SHA-256 for
+the Navigation2 1.3.12 archive. For offline review, stage those bytes as
+`../nav2.tar.gz`. From the robot root in Bash, verify the checksum before
+extracting anything:
 
 ```bash
-cd ~/patrolbot-repo/docker
-./patrolbot-status
+sha256sum ../nav2.tar.gz
 ```
 
-Docker health checks inspect expected processes without continuously creating
-ROS DDS participants. The on-demand status command adds SBC data-path,
-telemetry freshness, lifecycle, and TF checks:
+Expect `bcdf575c86250d63007595c992b9c5785c3ec907e897b79abfb4fc7eacbd1129`.
+Stop on a mismatch.
 
-- `OVERALL=ready` (exit 0): every software, telemetry, localization, and commissioned hardware gate is ready.
-- `OVERALL=degraded` (exit 2): containers are healthy but hardware or ROS
-  readiness is incomplete.
-- `OVERALL=unhealthy` (exit 1): container liveness failed.
-
-`degraded reason=sbc-unavailable` means fresh `/odom` was not observed through
-the bridge; it does not mean the containers failed. The command intentionally
-does not open a separate TCP probe to the single-client hardware server. It
-retries lifecycle discovery to tolerate ROS graph startup delay. The 2026-07-22
-stationary acceptance found the containers and telemetry path healthy, while
-status correctly remained degraded on intentionally deferred physical readiness
-such as joystick, localization, dock pose, and bumpers. The command also enforces one publisher for each hardware
-topic and BEST_EFFORT reliability for `/scan` and `/sonar`, so a second bridge or
-an outdated sensor QoS deployment cannot pass readiness unnoticed.
-It also requires the bridge container's Fast DDS publication mode to be
-`ASYNCHRONOUS`; the default synchronous mode can block the sensor publisher
-worker on a stalled DDS reader. Readiness also rejects unattended
-`ros2 topic hz` processes: wrapping `docker exec` in an outer timeout can leave
-the ROS subscriber running with an unread output pipe, which eventually
-back-pressures the sensor writer.
-
-## Rollback
-
-For rollback, preserve the exact prior image tag, protected environment file, deployed source tree,
-container inspection, and generated checksums before cutover. Restore only the affected services;
-do not use an old unrelated Compose directory:
+**Rehearse the patch series.** The [consumer inventory](../ros2/launch-system.md#patched-interfaces)
+identifies the behavior to test. Extract and patch only a scratch copy:
 
 ```bash
-cd /home/ubuntu/patrolbot-repo
-# restore the verified prior source and docker/.env from the backup manifest
-docker compose --env-file docker/.env -f docker/docker-compose.yml \
-  up -d --no-deps bringup bridge navigation
+scratch=$(mktemp -d)
+tar xzf ../nav2.tar.gz -C "$scratch" --strip-components=1 \
+  navigation2-1.3.12/{nav2_core,nav2_amcl,nav2_costmap_2d,nav2_behaviors,nav2_behavior_tree,nav2_bt_navigator,nav2_route,nav2_regulated_pure_pursuit_controller,nav2_lifecycle_manager}
+for f in docker/nav2-patches/*.patch; do
+  patch --batch -d "${scratch:?set scratch to extracted Nav2 sources}" -p1 < "$f" || exit 1
+done
 ```
 
-Deployment snapshots are retained on the Pi under `/home/ubuntu/backups/`, in timestamped
-directories named `<UTC-timestamp>-<slug>`, and off-host in the ignored `backups/` directory.
-The Pi keeps the **two newest** snapshots; older ones are rotated away, so `~/backups/` is not
-an archive.
+At the reviewed pins all 19 applied, but `0018` used offsets and fuzz
+in the navigator header. Inspect the actual admission check and test
+rejections before trusting the result. Do not rerun on a patched tree.
 
-The outgoing snapshot **MUST NOT** be pruned until its replacement has been confirmed working
-on the robot — it is the only cheap revert path.
+**Build from the original robot checkout.** The recipe independently
+fetches and patches fresh sources. Compute the patch label as sorted
+basename, NUL and file bytes for each patch, as in `docker/rollout_docker.py`.
 
-After any network or deployment change, verify `/odom`, `/scan`, `/sonar`, `/battery`,
-`/diagnostics`, `odom → base_link`, and `base_link → laser_frame`. Joystick and
-Nav2 goal tests require a clear area and an operator at the deadman/E-stop.
+```bash
+patches=$(python3 - <<'PY'
+from pathlib import Path
+import hashlib
+h = hashlib.sha256()
+for p in sorted(Path('docker/nav2-patches').glob('*.patch')):
+    h.update(p.name.encode() + b'\0' + p.read_bytes())
+print(h.hexdigest())
+PY
+)
+core="patrolbot:nav2-${rev:0:12}"
+docker build -f docker/Dockerfile.nav2-fixes -t "$core" \
+  --build-arg PATROLBOT_BASE_IMAGE="$base" \
+  --build-arg PATROLBOT_NAV2_PATCH_SHA256="$patches" .
+```
 
-## Operational safeguards
+The recipe installs nine selected packages under `/opt/patrolbot_nav2`
+with tests disabled. Its entrypoint sources the robot workspace **then**
+the overlay. Confirm effective prefixes in an isolated candidate:
 
-- Containers use `restart: unless-stopped`, graceful shutdown, an init process,
-  and bounded JSON logs.
-- Containers share the host IPC namespace for Fast DDS. Their ROS logs persist
-  separately under `logs/bringup`, `logs/bridge`, and `logs/navigation`.
-- Only the navigation container receives read/write `/dev/input` access and
-  read/write input-device cgroup permission, which `joy_node` needs to upload
-  finite F710 force-feedback effects. The stack is not privileged.
-- The bridge being unable to contact the configured SBC endpoint does not fail container
-  liveness or create a restart loop.
+```bash
+docker run --rm --network=none --ipc=private "$core" ros2 pkg prefix nav2_amcl
+docker run --rm --network=none --ipc=private "$core" ros2 pkg prefix nav2_bt_navigator
+```
+
+Both must resolve inside `/opt/patrolbot_nav2/install`. The label is
+caller-supplied; compare the actual patch bytes too. `Dockerfile.ros-overlay`
+instead checks an inherited patch set and rebuilds robot packages on that
+base. It **cannot install new native patches**. Keep the [test images](../development/testing.md)
+separate from both paths.
+
+## Web bridge and dashboard images
+
+From `patrolbot/`, derive the Pi web image from the **same final core**
+used by the three robot roles:
+
+```bash
+docker build -f docker/Dockerfile.web-bridge \
+  --build-arg PATROLBOT_BASE_IMAGE="$core" \
+  -t "patrolbot-web-bridge:${rev:0:12}" .
+```
+
+This adds WebSocket and resource dependencies. The node comes from the
+**dashboard checkout mount**. Compare both installed `BaseState` definitions
+and the mounted revision. An old type can silently lose telemetry.
+
+From `patrolbot-dashboard/`, a separate server builder can run:
+
+```bash
+docker compose -f infrastructure/docker-compose.local.yml --profile mock config --quiet
+docker build -f infrastructure/Dockerfile.server -t patrolbot-dashboard:review .
+```
+
+<a id="services"></a>
+<a id="rollback"></a>
+<a id="operational-safeguards"></a>
+
+The [server image](https://github.com/cmu-impactlab/patrolbot-dashboard/blob/ed352b20bdab79df5bdc095cc06a5177bf59b201/infrastructure/Dockerfile.server)
+uses Node 22 with `npm install` and Vite, then Python 3.12 with
+`server/constraints.txt`, packaged UI, shared data, contracts and maps.
+It instantiates the catalog during build. Run the separate frontend
+type/tests and [pairing checks](../development/testing.md#dashboard-and-paired-contracts).
+Local Compose uses host networking; the [loopback tutorial](../getting-started/quickstart.md)
+is the isolated development path. Never combine mock and real device sessions.
+See [deployment](robot-deployment.md) for the production profile.

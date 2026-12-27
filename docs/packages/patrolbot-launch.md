@@ -1,98 +1,36 @@
 ---
 title: patrolbot-launch
-description: The mobile-base package — twist_mux velocity arbitration plus the velocity smoother and its lifecycle manager.
+description: Mobile-base input ownership, command remapping and recovery of the final velocity smoother.
 ---
 
 # patrolbot-launch
 
-The mobile-base layer between the bridge and the autonomy: it arbitrates who controls the robot
-(`twist_mux`) and shapes the winning command (`teleop_velocity_smoother`) before it reaches the
-bridge.
+<a id="purpose"></a>
+<a id="example-usage"></a>
 
-| | |
+`ros2_ws/src/patrolbot-launch/` owns the last velocity selection before the
+hardware bridge. Follow the [three includes](../ros2/launch-system.md#mobile-base-launch)
+from `launch/bringup.xml`. Removing the navigation container does not remove
+the gamepad processes. Losing bringup can remove both manual control and the
+ROS protective zero path.
+
+<a id="dependencies"></a>
+<a id="package-layout-active-files"></a>
+<a id="public-interfaces"></a>
+<a id="internal-architecture-the-remaps-that-matter"></a>
+
+| File | Contract |
 |---|---|
-| **Deploys to** | **Raspberry Pi** |
-| **Build type** | `ament_python` |
-| **Entry launch** | `bringup.xml` (`ros2 launch patrolbot-launch bringup.xml`) |
-| **Source** | `ros2_ws/src/patrolbot-launch/` |
-| **Runtime source** | installed package; symlink-install points back to `src/` |
+| `param/defaults/mux.yaml` | Priorities and expiry times for all six [input slots](../safety/safety-chain.md#arbitration-and-obstacle-handling) |
+| `launch/mobile_base.xml` | `cmd_vel_mux` selects a `Twist` on `/cmd_vel_out` |
+| `launch/smoother.xml` | Remaps the smoother's input `/cmd_vel` to `/cmd_vel_out` and output `cmd_vel_smoothed` to `/cmd_vel`; reversing these creates the wrong consumer graph |
+| `param/defaults/smoother.yaml` | Default open-loop 20 Hz smoothing, 0.5 s input timeout. `PATROLBOT_SMOOTHER_PARAMS_FILE` can select resolved startup settings. |
+| `lifecycle_mgr.py` | Checks maintenance and persistent holds before configuring and activating the smoother. Respawning the executable alone leaves it unconfigured. |
 
-## Purpose
+<a id="where-to-read-more"></a>
 
-Provide the `cmd_vel` arbitration and final smoothing stage. Navigation and the joystick both
-produce velocity commands; this package decides which wins (joystick overrides), smooths it, and
-hands a single `/cmd_vel` to the bridge.
-
-## Dependencies
-
-`twist_mux`, `nav2_velocity_smoother`, `rclpy`, `ros2launch`. The Python package metadata carries
-scaffold-default maintainer, description, and license values, and the package manifest declares
-only `ros2launch`.
-
-## Package layout (active files)
-
-| Path | Role |
-|---|---|
-| `launch/bringup.xml` | includes `mobile_base.xml` + `smoother.xml` |
-| `launch/mobile_base.xml` | `twist_mux` only (name `cmd_vel_mux`, loads `mux.yaml`) |
-| `launch/smoother.xml` | `teleop_velocity_smoother` (with remaps) + `lifecycle_mgr.py` |
-| `param/defaults/mux.yaml` | twist_mux input priorities |
-| `param/defaults/smoother.yaml` | velocity smoother limits |
-| `lifecycle_mgr.py` | persistent manager: configure/activate the smoother and recover respawns |
-| `patrolbot-sh.p` | ARIA hardware profile (carried here too) |
-
-Superseded alternate-driver, joystick/keyboard, smoother, and LiDAR launch
-experiments were removed after dependency review; they remain recoverable from
-Git history.
-
-## Public interfaces
-
-| Node | Subscribes | Publishes |
-|---|---|---|
-| `twist_mux` (`cmd_vel_mux`) | `input/joy` (8), `input/navi` (5), + unused 10/8/6 | `cmd_vel_out` |
-| `teleop_velocity_smoother` | `/cmd_vel_out` (remapped in) | `/cmd_vel` (remapped out) |
-| `lifecycle_manager_script` | — | client of `/teleop_velocity_smoother/change_state` |
-
-## Internal architecture — the remaps that matter
-
-```mermaid
-flowchart LR
-    NAVI["input/navi (5)"] --> TM["twist_mux"]
-    JOY["input/joy (8)"] --> TM
-    TM -->|"cmd_vel_out"| VS["teleop_velocity_smoother"]
-    VS -->|"/cmd_vel"| BR["bridge"]
-    LC["lifecycle_mgr.py"] -. "configure + activate" .-> VS
-```
-
-`smoother.xml` remaps the `nav2_velocity_smoother` so it consumes the mux output and emits the real
-`/cmd_vel`:
-
-```xml
-<remap from="/cmd_vel" to="/cmd_vel_out"/>      <!-- input  -->
-<remap from="cmd_vel_smoothed" to="cmd_vel"/>   <!-- output -->
-```
-
-Because `nav2_velocity_smoother` is a lifecycle node, `lifecycle_mgr.py` calls `change_state`
-(configure → activate) at startup; without it the smoother never publishes and the robot won't
-move under navigation. See [Services](../ros2/services.md#velocity-smoother-lifecycle-transition).
-
-!!! success "No `build_backup` runtime copy"
-    The Pi 5 `patrolbot-bringup` container launches the package by name:
-    `ros2 launch patrolbot-launch bringup.xml`. The old
-    `~/build_backup/patrolbot-launch/` target was removed on 2026-06-28.
-
-## Example usage
-
-```bash
-ros2 launch patrolbot-launch bringup.xml
-ssh robot-pi2 'docker logs --tail 100 patrolbot-bringup'
-
-# Confirm the smoother activated and /cmd_vel is flowing
-ros2 lifecycle get /teleop_velocity_smoother
-ros2 topic hz /cmd_vel
-```
-
-## Where to read more
-
-- The full chain it sits in: [Software Architecture → cmd_vel chain](../architecture/software-architecture.md#the-cmd_vel-arbitration-chain).
-- Launch detail: [ROS 2 → Launch System → Mobile-base launch](../ros2/launch-system.md#mobile-base-launch).
+When `/cmd_vel_out` is active but `/cmd_vel` is silent, inspect lifecycle state,
+holds, remaps and the actual publisher identity. If both are active, move to
+[bridge admission](patrolbot_bridge.md). Confirm achieved rates and behavior
+after a restart on the target image. The packaged `patrolbot-sh.p` is a model
+profile, not proof of hardware geometry or the active ARIA configuration.

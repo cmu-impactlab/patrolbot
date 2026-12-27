@@ -1,114 +1,80 @@
 ---
 title: ROS 2 Actions
-description: The Nav2 actions and fail-closed custom undock action exposed by PatrolBot.
+description: Navigation, map and departure action contracts, ownership and result interpretation.
 ---
 
-# ROS 2 Actions
+# ROS 2 actions
 
-PatrolBot exposes the standard [Nav2](https://docs.nav2.org/) actions plus one custom guarded
-undock action. They are operator-facing autonomy entry points and can cause motion; listing an
-action here is not authorization to call it.
+<a id="sending-a-goal"></a>
 
-## Primary navigation actions
+Track a goal through submission, acceptance, feedback, cancellation and terminal
+result. A goal handle identifies an accepted goal. A dashboard command ID or the
+last visible path is not a substitute for that handle.
 
-| Action | Type | Server | Triggered by |
-|---|---|---|---|
-| `navigate_to_pose` | `nav2_msgs/action/NavigateToPose` | `bt_navigator` | reviewed local/dashboard client |
-| `navigate_through_poses` | `nav2_msgs/action/NavigateThroughPoses` | `bt_navigator` | multi-pose runs |
-| `follow_waypoints` | `nav2_msgs/action/FollowWaypoints` | `waypoint_follower` | patrol-style waypoint lists |
+<a id="primary-navigation-actions"></a>
+<a id="sub-actions-used-by-the-behavior-tree"></a>
 
-```mermaid
-sequenceDiagram
-    participant Op as Authorized command client
-    participant BT as bt_navigator
-    participant Plan as planner_server
-    participant Ctrl as controller_server (RPP)
+## Navigation
 
-    Op->>BT: navigate_to_pose goal (map frame)
-    BT->>Plan: compute_path_to_pose
-    Plan-->>BT: global path
-    loop until goal reached / aborted
-        BT->>Ctrl: follow_path
-        Ctrl-->>BT: feedback (distance remaining)
-    end
-    BT-->>Op: result (succeeded / aborted + error code)
-```
+| Action | Server | How the normal path uses it |
+|---|---|---|
+| `/navigate_to_pose`, `/navigate_through_poses` | `bt_navigator` | `NavigateToPose` and `NavigateThroughPoses` use separate configured behavior trees. The dashboard goal path uses single-pose navigation. |
+| `/compute_path_to_pose`, `/compute_path_through_poses` | `planner_server` | Compute a global path for the tree |
+| `/follow_path` | `controller_server` | Follow the path and check progress; sends velocity to the first mux |
+| `/backup`, `/spin`, `/wait` | `behavior_server` | Recovery actions. `Spin` also participates in the managed turn; `BackUp` does **not** separate charging contacts. |
+| `/follow_waypoints` | `waypoint_follower` | Separate waypoint interface; loading this component does not establish a running patrol routine |
 
-## Sub-actions used by the behavior tree
+<a id="failure-modes"></a>
 
-These are invoked by the behavior tree inside `bt_navigator`, not usually by an operator directly:
+These actions use `nav2_msgs/action/` types. Check lifecycle state and the
+[execution trace](../internals/state-machines.md) before interpreting an
+unavailable server as a transport fault.
 
-| Action | Type | Server | Role |
-|---|---|---|---|
-| `compute_path_to_pose` | `nav2_msgs/action/ComputePathToPose` | `planner_server` | global plan (NavFn) |
-| `follow_path` | `nav2_msgs/action/FollowPath` | `controller_server` | local control (RPP) |
-| `smooth_path` | `nav2_msgs/action/SmoothPath` | `smoother_server` | path smoothing |
-| `spin` | `nav2_msgs/action/Spin` | `behavior_server` | recovery |
-| `backup` | `nav2_msgs/action/BackUp` | `behavior_server` | recovery |
-| `drive_on_heading` | `nav2_msgs/action/DriveOnHeading` | `behavior_server` | recovery |
-| `wait` | `nav2_msgs/action/Wait` | `behavior_server` | recovery |
+## Localization
 
-The generic Nav2 `docking_server`, `dock_robot`, and generic `undock_robot` actions are **not
-launched**. They were removed from the active lifecycle graph because their velocity output bypassed
-the safety chain.
+`/patrolbot/localize_on_map` is the hardware bridge's `LocalizeOnMap` action.
+The goal carries `request_id`, `map_id`, `map_revision`, pose, `measured_pose`
+and `operator_authorized`. Feedback identifies the stage and active map.
+The result independently reports `code`, `map_activated`, `localized` and the
+active ID/revision. A canceled request can leave the new map installed.
+Reconcile the result with `BaseState` before placing another pose.
 
 ## PatrolBot undock
 
-| Action | Type | Server | Role |
-|---|---|---|---|
-| `/patrolbot/undock` | `patrolbot_interfaces/action/Undock` | `patrolbot_dock_manager` | operator-facing orchestration |
-| `/patrolbot/hardware_undock` | `patrolbot_interfaces/action/HardwareUndock` | `patrolbot_bridge` | the SBC-owned physical separation |
+| Endpoint and type | Owner and input | Feedback and terminal evidence |
+|---|---|---|
+| `/patrolbot/undock` · `Undock` | Dock manager; dock ID, reverse distance (m), speed (m/s), validation and operator authorization | Manager phase, ages, remaining time; check `success`, `physically_clear`, `final_dock_state`, `manual_recovery_required` and motor state |
+| `/patrolbot/hardware_undock` · `HardwareUndock` | Bridge; `clearance_distance` (m), `reverse_speed` (m/s), `maximum_duration` (s), `validation_mode` | SBC phase, distance, lateral error (m), heading error (rad), release attempts and rear range. Result includes clearance and session generation. |
+| `/patrolbot/undock_turn` · `UndockTurn` | Bridge; previous hardware **ROS goal UUID**, `session_generation`, `target_yaw` (rad) | `radians_traveled`, result code and success. Requires an owned handoff. |
 
-Contact separation is **not** performed on the Pi. The SBC owns charger release, motor enable,
-reverse velocity, encoder displacement, charge-state recovery, stall detection and rear
-sonar/bumper safety as one exclusive, stateful operation. Nav2 `BackUp` is no longer used to
-escape the charging contacts.
+The bridge creates a separate wire UUID for `UNDOCK`. Do not pass that UUID
+as the hardware ROS goal ID. The manager checks stationary clearance and
+session continuity before requesting the turn. The controller Start-button
+path uses `MANUAL_UNDOCK` instead. Neither path requires an AMCL refresh to
+finish. Validation mode can move the base [beyond the initial clearance request](../internals/state-machines.md#interpreting-the-reverse-trace).
+Automatic `dock_robot` and generic
+`undock_robot` servers are absent from the standard launch.
 
-`patrolbot_dock_manager` publishes no `Twist`. It validates the Pi-side gates it alone can see —
-localization, the velocity command path, whether another navigation action is running, plus the
-SBC's own verdict on whether the robot is docked and commissioned — then sends one
-`HardwareUndock` goal and relays its progress. Once the SBC reports physical clearance and hands
-motion authority back **with the motors still live**, the manager refreshes AMCL and performs the
-turn away from the dock as a Nav2 `Spin`, so that leg keeps full costmap and collision-monitor
-awareness.
+## Result codes are local to each type
 
-Manager states: `IDLE → PRECHECK → VERIFY_LOCALIZATION → VERIFY_COMMAND_PATH → HARDWARE_UNDOCK →
-RESTORE_LOCALIZATION → TURN_AWAY_FROM_DOCK → STOPPED → COMPLETE`, with `ABORTED`/`FAULT` reachable
-from every step.
+| `patrolbot_interfaces/action/` | OK | Canceled | Timeout | Example of a distinct failure |
+|---|---:|---:|---:|---|
+| `LocalizeOnMap` | 0 | 3 | 4 | 5 = `SEED_INNOVATION_REJECTED` |
+| `Undock` | 0 | 9 | 10 | 7 = `COMMAND_PATH_FAILED` |
+| `HardwareUndock` | 0 | 13 | 5 | 14 = `HARDWARE_PROFILE_UNCOMMISSIONED` |
+| `UndockTurn` | 0 | 4 | 5 | 3 = `MOTION_FAILED` |
 
-`HardwareUndock` deliberately has no `operator_authorized` field: a boolean any ROS client can set
-is not authorization. That belongs to the manager-facing action, dashboard authentication and ROS
-access policy. It also has no turn field — angular velocity is exactly zero for the whole SBC
-operation.
+`dock_manager.py::_undock_result_code` maps a child `SENSOR_BLOCKED` to
+`SENSOR_FAILED` and `HARDWARE_PROFILE_UNCOMMISSIONED` to `PRECHECK_FAILED`.
+A child cancellation after bridge revocation can become `SAFETY_FAULT` if the
+parent caller did not cancel. Missing child results can become `MOTION_FAILED`
+even when displacement is unknown.
 
-**Current availability.** A production goal is refused with
-`HARDWARE_PROFILE_UNCOMMISSIONED` until the SBC's rear-sonar indices, E-stop semantics and fault
-masks have been physically validated (see `hardware/patrolbot_hw_server/undock_profile.conf`). A
-bounded `validation_mode` goal (≤ 0.10 m, ≤ 0.05 m/s) is the only exception, so the commissioning
-session can exercise the real operation under supervision.
-
-## Sending a goal
-
-```bash
-# Equivalent to RViz "Nav2 Goal"
-ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
-  "{pose: {header: {frame_id: map}, pose: {position: {x: 2.0, y: 1.0}, orientation: {w: 1.0}}}}"
-```
-
-!!! warning "Goals require the navigation half to be active"
-    Localization activates within seconds, but the navigation half (costmaps, planner, controller)
-    is delayed ~20 s and becomes available after staged activation. A `navigate_to_pose` goal
-    sent before then is rejected. Supplying an initial pose through an authorized local interface
-    does **not** require the navigation half. See
-    [Execution Flow](../architecture/execution-flow.md#nav2-staged-activation).
-
-## Failure modes
-
-- **"No valid trajectories" / goal aborts.** Historically caused by `local_costmap` updating at
-  1 Hz while the controller ran at 5 Hz → "Costmap timed out waiting for update". Fixed by raising
-  `local_costmap update_frequency` to 5.0. See [Debugging](../development/debugging.md).
-- **Goal rejected immediately.** The Nav2 lifecycle nodes are not active, or the robot has no
-  pose because `/odom` has gone silent. A silent `/odom` means the SBC link is down — see
-  [Limitations](../reference/limitations.md).
-- **Robot "boxed in".** Laser shows obstacles within the footprint; the `collision_monitor`
-  stop-box halts motion. Inspect `/scan` from the Pi 5 `patrolbot-bridge` container.
+Read the ROS terminal status **and** the typed result. Neither a timeout nor
+an accepted cancellation establishes physical rest. Inspect the original
+definitions in [`ros2_ws/src/patrolbot_interfaces/action/`](https://github.com/cmu-impactlab/patrolbot/tree/f0ab9ee72b3a341d11c8343b275c774dd23a0a4d/ros2_ws/src/patrolbot_interfaces/action)
+and compare the [wire codes](../reference/wire-protocol.md#status-codes).
+The call sites are `patrolbot_dock_manager/patrolbot_dock_manager/dock_manager.py`
+and `patrolbot_bridge/patrolbot_bridge/{bridge_node,map_runtime,undock_turn}.py`
+under `ros2_ws/src/`. Verify actual server availability, result delivery and
+authority release on the installed pair.

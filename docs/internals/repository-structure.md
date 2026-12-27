@@ -1,84 +1,50 @@
 ---
-title: Repository Structure
-description: The canonical monorepo layout, deployed Pi workspace, Docker files, and SBC project directory.
+title: Repository structure
+description: Locate source owners in the robot and dashboard repositories and identify the consumers of a change.
 ---
 
-# Repository Structure
+# Repository structure
 
-The Pi source and deployment definitions live in this monorepo. Robot machines contain
-deployed copies; they are not the canonical editing location.
+Start at the [paired revisions](../architecture/overview.md#source-revisions).
+Paths are relative to the named checkout. A source directory is not a
+guarantee that a process is installed or launched.
 
-## Pi filesystem (`/home/ubuntu`)
+<a id="this-monorepo"></a>
+<a id="where-to-edit-for-a-given-change"></a>
 
-```
-/home/ubuntu/
-├── ros2_ws/                          # the colcon workspace
-│   ├── src/
-│   │   ├── patrolbot_bridge/         # ament_python — TCP bridge
-│   │   ├── patrolbot_interfaces/     # ament_cmake — typed contracts
-│   │   ├── patrolbot_dock_manager/   # ament_python — guarded undock
-│   │   ├── patrolbot_docking_plugins/# ament_cmake — dormant dock-in plugin
-│   │   ├── patrolbot_navigation/     # ament_cmake  — Nav2
-│   │   ├── patrolbot-launch/         # ament_python — mobile base (SOURCE)
-│   │   └── rosaria2/                 # ament_cmake  — legacy
-│   ├── build/  install/  log/        # colcon artifacts — NOT source of truth
-├── ARIA/                             # AriaCoda library (libAria.so, headers, params)
-├── patrolbot-repo/                   # Pi 5 deployed source + Compose runtime
-└── patrolbot-sh.p                    # ARIA hardware profile (PatrolBot-SH)
-```
+## Robot · `patrolbot/`
 
-### Filesystem traps
-
-!!! success "1. `build_backup/` is no longer a runtime target"
-    The Pi 5 container launches `ros2 launch patrolbot-launch bringup.xml`. Older notes
-    that say `~/build_backup/patrolbot-launch/` is the deployed mobile-base copy are stale.
-
-!!! warning "2. `build/`, `install/`, `log/` are not source"
-    Standard colcon rule: never treat generated directories as canonical. `src/` is what you edit.
-
-!!! warning "3. Deployed trees are not canonical"
-    Edit and commit in this monorepo, then deploy the revision. Do not create nested Git
-    repositories inside `ros2_ws/src`.
-
-## SBC filesystem (`/home/ros`)
-
-The SBC filesystem and services were re-verified over live SSH on 2026-07-15;
-`SKILLS/sbc-architecture.md` remains the detailed architecture record.
-
-```
-/home/ros/
-├── patrolbot_hw_server/
-│   ├── patrolbot_server.cpp          # the ARIA TCP server source
-│   ├── patrolbot_server              # compiled binary
-│   └── Makefile
-└── .config/systemd/user/
-    └── patrolbot-server.service       # system units: socat-boot + patrolbot-wired-ip
-```
-
-The SBC has **no colcon workspace and no ROS 2** — just the Makefile project. See
-[`patrolbot_hw_server`](../packages/patrolbot_hw_server.md).
-
-## This monorepo
-
-```
-patrolbot/  (github.com/cmu-impactlab/patrolbot)
-├── docs/                 # this site's Markdown
-├── ros2_ws/src/          # Pi ROS 2 package source
-├── docker/               # main Pi 5 image, Compose, health and status tools
-├── mkdocs.yml
-├── requirements.txt
-└── .github/workflows/deploy.yml
-```
-
-## Where to edit for a given change
-
-| Change | Edit | Then |
+| Change | Source owner | Check with |
 |---|---|---|
-| Bridge behavior | `ros2_ws/src/patrolbot_bridge/...` | rebuild/restart bridge |
-| Nav2 params / launch / map | `ros2_ws/src/patrolbot_navigation/...` | rebuild/restart nav |
-| Mobile base (twist_mux/smoother) | `ros2_ws/src/patrolbot-launch/...` | restart bringup; rebuild if adding files |
-| SBC server | `hardware/patrolbot_hw_server/` in this monorepo | offline tests, then separately authorized deployment |
-| Docker deployment | `docker/...` and `ros2_ws/src/...` | build/deploy a revision |
-| These docs | `docs/...` | `mkdocs serve` to preview |
+| Serial controller, acquisition, TCP or departure | `hardware/patrolbot_hw_server/` — C++, Makefile, profile, `systemd/` | [Wire format](../reference/wire-protocol.md) and [motion matrix](../safety/safety-chain.md) |
+| Change a ROS type | `ros2_ws/src/patrolbot_interfaces/{msg,srv,action}/` and CMake generation list | [Topics](../ros2/topics.md), [services](../ros2/services.md), [actions](../ros2/actions.md) |
+| Decode telemetry, enforce holds, localize or coordinate a turn | `ros2_ws/src/patrolbot_bridge/` | [Bridge](../packages/patrolbot_bridge.md) |
+| Mobile base, launch or manual input | `ros2_ws/src/patrolbot-launch/` and `patrolbot_navigation/` under the same root | [Resolved launch graph](../ros2/launch-system.md) |
+| Plans, behavior trees, costmaps, floor assets | `ros2_ws/src/patrolbot_navigation/` and `docker/nav2-patches/` | [Navigation](../packages/patrolbot_navigation.md) |
+| Departure action or plugin | `ros2_ws/src/patrolbot_dock_manager/`, `ros2_ws/src/patrolbot_docking_plugins/` | [Managed departure](state-machines.md#managed-departure); installing plugins does not start a docking server |
+| Image, startup or regression gate | `docker/`, `.github/workflows/`, `contracts/` | [Build profiles](../getting-started/building.md), [tests](../development/testing.md) |
+| Site | `docs/`, `mkdocs.yml`, `requirements.txt` | [Workspace](../development/workspace-setup.md) |
 
-See [Component Breakdown](component-breakdown.md) for what each of these components does.
+<a id="filesystem-traps"></a>
+
+`rosaria2` is a [legacy alternative](../packages/rosaria2.md). Never give
+it concurrent control of the base. Generated `build/`, `install/` and
+`log/` trees are local outputs, not change destinations.
+
+## Dashboard · `patrolbot-dashboard/`
+
+| Change | Start here |
+|---|---|
+| Device subscription, conversion or command dispatch | `ros2_ws/src/patrolbot_web_bridge/` (Pi) |
+| Wire examples and shared rules | `shared/schemas/`, `contracts/` |
+| Validation, permissions, fan-out and storage | `server/app/` and `server/tests/` |
+| Map contents and revisions | `server/maps/catalog/`, `scripts/verify_floor_maps.py` |
+| Client types, state and presentation | `frontend/src/types/`, `frontend/src/stores/`, `frontend/src/widgets/` |
+| Simulated device | `mock-robot/mock_robot/`, `scripts/smoke.py` |
+| Hosted server and proxy | `infrastructure/` — distinct from the Pi web bridge |
+
+<a id="pi-filesystem-homeubuntu"></a>
+<a id="sbc-filesystem-homeros"></a>
+
+See [deployment layout](../deployment/robot-deployment.md) for runtime
+locations and [configuration](../reference/configuration.md) for precedence.

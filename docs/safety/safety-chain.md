@@ -1,220 +1,205 @@
 ---
-title: Safety Chain
-description: Every layer between a velocity command and the motors — the priority mux, the smoother, the collision monitor, the safety watchdog, and the hardware E-stop that overrides all of them.
+title: Motion authorization and safety
+description: Trace command ownership, movement checks, stop paths and ambiguous outcomes across the Pi, SBC and dashboard.
 ---
 
-# Safety Chain
+<a id="safety-chain"></a>
 
-This page describes what stops PatrolBot and in what order. It is reference material: it states
-what each layer does and what it cannot do.
+# Motion authorization and safety
 
-The key words **MUST**, **MUST NOT**, and **SHOULD** are to be interpreted as described in
-[RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+**An enabled motor flag is not permission to move.** For example, a stationary robot
+on charge can acknowledge motor enable and still reject ordinary forward velocity.
+Conversely, a managed departure can start with motors disabled. Its controller owns
+release and enable as part of the maneuver.
 
-## The command path
+<a id="the-command-path"></a>
 
-Every velocity command reaches the motors through the same chain. Nothing bypasses it.
+Use the [ROS graph](../architecture/software-architecture.md#the-cmd_vel-arbitration-chain)
+to find the producer of a command. Then ask three separate questions: who owns the
+operation, which input won arbitration, and what did the SBC actually admit?
+
+## Command by state
+
+These are implementation decisions, **not operating instructions**. Read each column
+as one condition with all unrelated checks satisfied. Intersect the conditions:
+an E-stop still blocks enable on a clear dock. Offline means the Pi has lost the
+hardware session. Stale refers to required observations on an otherwise connected
+link. Fault can mean an asserted E-stop, fault flags or a latched dock fault; these
+have different predicates. Charging means confirmed contact here, not an isolated
+battery bit. Undocking means exclusive SBC separation. Unknown means an unproven
+dock state, not a lost command result.
+
+**Check** means the state alone does not exclude the request; apply the row's
+conditions below. **Block** means this route cannot authorize movement or complete
+that request under the stated condition. **Local** means software state can still
+change without a hardware outcome. **Owner** means only the existing operation can
+continue. **Stop** means the stop path can be requested, not that rest is proven.
+
+On small screens, scroll across the table to compare all seven conditions.
+
+| Request / decision point | Offline | Stale | Fault | Charging | Clear | Undocking | Unknown |
+|---|---|---|---|---|---|---|---|
+| Motor enable, bridge → SBC | Block | Check¹ | Check¹ | Check | Check | Block | Check |
+| Motor disable, bridge → SBC | Block | Stop | Stop | Stop | Stop | Stop | Stop |
+| Nonzero ordinary `DRIVE`, SBC | Block | Check² | Check² | Block | Check | Block | Block |
+| Joystick / web manual movement, end to end | Block | Block³ | Block³ | Block | Check | Block | Block |
+| Autonomous movement, end to end | Block | Block³ | Block³ | Block | Check | Block | Block |
+| Zero `DRIVE`, SBC | Block | Stop | Stop | Stop | Stop | Owner | Stop |
+| Navigation stop / cancel | Local | Stop | Stop | Stop | Stop | Owner⁴ | Stop |
+| Standalone charge release, bridge → SBC | Block | Block | Check⁵ | Check | Check⁵ | Block | Check⁵ |
+| Managed or controller departure, new request | Block | Block | Block | Check | Block | Owner | Block |
+| Managed turn after handoff | Block | Block | Block | Block | Check | Block | Block |
+| Cancel departure | Local | Stop | Stop | Stop | Stop | Stop | Stop |
+| Dock observer reset | Block | Block | Check⁶ | Check⁶ | Check⁶ | Block | Block |
+| LiDAR power, bridge → SBC | Block | Block | Check⁷ | Check | Check | Block | Check |
+| Host software reset | Local | Local | Local | Local | Local | Local | Local |
+
+1. **Enable:** valid request ID, session, no competing SBC operation or intervening
+   disable. Both power predicates reject E-stop. The ordinary service checks for
+   stationarity, telemetry age, charge, fault flags and ready laser are **not**
+   applied to enable. A dock fault alone is not an E-stop. The web bridge also
+   checks outstanding movement. See [motor control](../devices/actuators.md).
+2. **SBC drive:** `classifyDrive` does not inspect ROS message ages. It checks
+   current laser readiness, enabled motors, no E-stop, no critical masked fault,
+   no pending control, confirmed clearance and bounded velocities. Directional
+   bumpers are checked separately. A stale charge indication can coexist with
+   proven clearance; charge state is not the clearance predicate.
+3. **Ordinary sources:** loss of required sensor evidence or a watchdog fault
+   triggers a protective zero in a functioning chain. Manual mode has a limited
+   alternate freshness path below. Missing AMCL alone does not block all manual
+   motion. A local Nav2 goal may be accepted even when execution cannot move.
+4. **Cancellation:** canceling a navigation goal does not cancel SBC departure.
+   Use the owning action's cancellation path. Ordinary zeros are ignored during
+   exclusive separation, including zeros selected by the mux.
+5. **Release:** bridge checks stationary odometry, charge and flags within 0.5 s,
+   no fault flags, valid charge state, ready laser and no conflicting hold.
+   It does not apply the enable E-stop predicate to release. Charge already zero
+   with motors off can return `already_released`; with motors on it rejects.
+   The dashboard additionally requires charging. Release never clears a fault.
+6. **Reset:** known terminal operations, released inputs, fresh stationary hardware
+   and rear evidence, no E-stop, wheel stall, blocking fault or obstructing rear
+   bumper for fault recovery. Safe confirmed states can be acknowledged unchanged.
+   Recovery from `FAULT_STOPPED` returns to `UNKNOWN`, never directly to clear.
+7. **Scanner:** requires supported power control, fresh stationary hardware and
+   idle navigation, no conflicting work or hardware fault flags. A scanner fault
+   differs from a base fault; unknown or starting laser state blocks the request.
+   A separate host supervisor controls software reset. Its availability is not
+   determined by this dock matrix.
+
+## Ownership and outcomes
+
+| Command and owner | Example refusal or stop | Terminal evidence, hold and recovery |
+|---|---|---|
+| Enable · Pi service and SBC | E-stop asserted, pending request, disable supersedes enable | Matched `RESULT` plus fresh motor flag. Timeout can leave power state unknown; do not infer disabled. |
+| Disable · SBC | No session means no delivery | A new request preempts pending control or separation, commands zero and disables. Confirm disabled; it does not reset dock faults. |
+| Ordinary drive · SBC | Nonzero with unknown dock → zero outside exclusive operation | No ACK. Compare fresh pose, velocities and base flags. Resolve the blocking input before reassessing. |
+| Gamepad · local teleop | Deadman lost or input older than 0.4 s | Intent expires; unresolved cancellation can retain a priority-8 zero. Releasing does not resume a canceled goal. |
+| Web teleop · session lease | Lost lease, stale evidence or silence | Watchdog ends input and sends zero where possible. A new session requires explicit start. |
+| Autonomy · Nav2 | Invalid map context or lost localization | Check action result and measured rest. Restore pose evidence and submit a new goal if needed. |
+| Zero velocity · current producer | Ignored during exclusive separation | No acknowledgment. Check the actual owner and measured rest; a mux zero passes through smoothing. |
+| Navigation cancel · action client | No matching handle yet | Retain cancellation through delayed acceptance. A cancel response alone is not terminal; reconcile goal identity. |
+| Charge release · SBC | Motion during release | Failure may follow a disable. Confirm charge and motors separately; no clearance is granted. |
+| Managed departure · dock manager | Unconfirmed dock or stale rear readings | Inspect child result, clearance and manual recovery flag. A failed turn can follow successful separation. |
+| Controller departure · SBC | Non-neutral controls or missing capability | Unknown outcome retains the manual hold. Require stopped evidence and new input after handoff. |
+| Managed turn · Pi bridge | Conflicting publisher or invalid handoff | Revoke turn authority, request zero and inspect Spin result, odometry and lifecycle restoration. |
+| Departure cancel · current owner | Lost socket before terminal reply | Inspect physical state; canceled or unknown does not prove clearance. Resolve the owner before reset. |
+| Dock reset · observer | Wheel stall or unresolved motion | Verify new observer state; wait for independent evidence of contact or clearance. |
+| Scanner power · SBC | Unsupported capability or busy navigation | Wait for fresh acquisition, not just power ACK. A fault can require recovery and a new localization seed. |
+| Software reset · host supervisor | Missing supervisor or overlapping job | A timeout is ambiguous. Reconcile job status and [startup dependencies](../internals/startup-sequence.md); it is not an emergency stop. |
+
+## Which controller owns motion?
 
 ```mermaid
-flowchart LR
-    CTRL["controller_server"] -->|input/nav_controller p5| NMUX["nav_command_mux"]
-    BEH["behavior_server"] -->|input/nav_behavior p7| NMUX
-    DOCK["guarded undock_turn"] -->|input/docking p9| NMUX
-    NMUX -->|/cmd_vel_nav| VS["velocity_smoother"]
-    VS -->|/cmd_vel_smoothed| CM["collision_monitor"]
-    CM -->|input/navi p5| MUX["cmd_vel_mux"]
-    JOY["joy teleop"] -->|input/joy p8| MUX
-    TEL["dashboard teleop"] -->|input/teleop p7| MUX
-    WD["safety_watchdog"] -->|input/safety_controller p10| MUX
-    MUX --> OUT["/cmd_vel_out"]
-    OUT --> TS["teleop_velocity_smoother"]
-    TS --> CV["/cmd_vel"]
-    CV --> BR["patrolbot_bridge"]
-    BR -->|"DRIVE over TCP"| SBC["SBC"]
-    SBC --> M["motors"]
-    ESTOP["hardware E-stop"] -.->|"cuts motor power"| M
+stateDiagram-v2
+    [*] --> Ordinary
+    Ordinary --> Held: stale evidence or blocking fault
+    Held --> Ordinary: evidence restored and holds released
+    Ordinary --> Separation: admitted departure
+    Held --> Separation: authorized departure from confirmed dock
+    Separation --> ManagedTurn: stopped and clear handoff
+    Separation --> LocalTurn: controller mode on SBC
+    ManagedTurn --> Held: stop and reconcile
+    LocalTurn --> Held: settle and require new input
+    Separation --> Held: abort or unknown outcome
 ```
 
-In words: Nav2's internal sources are arbitrated by a first mux, smoothed, and checked by the
-collision monitor, which republishes the survivor as the *lowest-priority* input to the second
-mux. That second mux picks one source overall. The winner is smoothed again, published on
-`/cmd_vel`, forwarded by the bridge as a `DRIVE` line over TCP, and executed by the SBC. The
-hardware E-stop cuts motor power downstream of all of it.
+This is an ownership model, not the dock observer's enum. “Ordinary” means
+requests can be evaluated. A hold on normal drive while docked does not itself
+authorize departure. A safety fault must be resolved, not bypassed.
 
-## Two muxes, not one
+<a id="two-muxes-not-one"></a>
+<a id="nav_command_mux-inside-nav2"></a>
+<a id="cmd_vel_mux-the-main-arbiter"></a>
+<a id="velocity-limits"></a>
 
-This is the part that most often causes confusion. `nav_command_mux` arbitrates *within* Nav2;
-`cmd_vel_mux` arbitrates *between* Nav2, manual control, and safety.
+## Arbitration and obstacle handling
 
-!!! note "Package name versus node name"
-    Both are instances of the `twist_mux` **package**. Older text on this site refers to "the
-    twist_mux" — that means the node now named `cmd_vel_mux`. When reading parameters or node
-    output, use the node names on this page.
+Default topic names are below `/input/`. Timeouts release a mux slot; they are
+not braking times. Values come from `ros2_ws/src/patrolbot_navigation/config/nav2_params.yaml`
+and `ros2_ws/src/patrolbot-launch/param/defaults/mux.yaml`.
 
-### `nav_command_mux` — inside Nav2
-
-Runs in the navigation container and publishes `/cmd_vel_nav`. All inputs have a 0.25 s timeout.
-
-| Input topic | Priority | Source |
+| Selector | Inputs in descending priority (priority / timeout in seconds) | Next stage |
 |---|---|---|
-| `input/docking` | 9 | Guarded `undock_turn` owned turn |
-| `input/nav_behavior` | 7 | `behavior_server` (spin, back up, wait) |
-| `input/nav_controller` | 5 | `controller_server` (path following) |
+| `nav_command_mux` | `docking` 9/0.25, `nav_behavior` 7/0.25, `nav_controller` 5/0.25 | Nav smoother → Collision Monitor → `navi` |
+| `cmd_vel_mux` | `safety_controller` 10/0.2, `undock_turn` 9/0.25, `joy` 8/0.5, `teleop` 7/1, `switch` 6/1, `navi` 5/1 | Final smoother → `/cmd_vel` → bridge |
 
-Everything leaving this mux still passes through the collision monitor before reaching the
-second mux. The guarded undock publisher therefore outranks normal path following but does **not**
-escape collision monitoring — unlike Nav2's own `docking_server`, which writes straight to the
-base and is deliberately absent from the graph.
+<a id="collision-monitor"></a>
+<a id="settings-that-must-not-change"></a>
+<a id="what-this-chain-does-not-protect-against"></a>
 
-Guarded `undock_turn` publishes to `/input/docking`. Automatic dock-in remains parked and
-unlaunched. Any additional publisher **MUST** be reviewed against this chain.
+The switch slot has no established producer in the standard launch. The bridge
+uses the docking input and observes collision-filtered output for the guarded
+turn. Manual sources join **after** Collision Monitor. They do not inherit its
+spatial protection. The monitor uses velocity-selected zones, scan and sonar
+source timeouts of 0.5 s and front/rear minimum point counts of 8/1. A sparse
+front return may not reach the threshold. Exclusive reverse relies on the SBC's
+own rear checks, not the ROS polygon.
 
-### `cmd_vel_mux` — the main arbiter
+The SBC uses mapped contact bits: front blocks positive translation, rear blocks
+negative translation, either blocks rotation. The separate ROS watchdog bumper
+option is disabled in the supplied YAML. An invalid SBC mapping cannot provide
+this directional check; never infer a clear path from missing contact data.
 
-Runs in the bringup container and publishes `/cmd_vel_out`. Higher priority wins; a source that
-stops publishing releases its claim after its timeout.
+<a id="safety-watchdog"></a>
+<a id="hardware-e-stop"></a>
 
-| Input topic | Priority | Timeout (s) | Source |
-|---|---|---|---|
-| `input/safety_controller` | 10 | 0.2 | Safety watchdog |
-| `input/joy` | 8 | 0.5 | Joystick |
-| `input/teleop` | 7 | 1.0 | Dashboard deadman teleop (`patrolbot_web_bridge`) |
-| `input/switch` | 6 | 1.0 | Mode switching |
-| `input/navi` | 5 | 1.0 | All of Nav2, via the collision monitor |
+## Watchdogs and emergency stop
 
-Two consequences matter operationally:
+For original physical controls and switched power see the
+[guide, Ch. 2, §5.2 and §6.4](../reference/hardware-manuals.md#guide).
+The source cannot verify the wiring or electrical isolation of this unit.
 
-- **The joystick outranks all of Nav2 — and the dashboard teleop.** Picking up the controller
-  takes ownership mid-goal, regardless of which Nav2 source was driving; with both manual
-  channels held, `input/joy` (8) wins over `input/teleop` (7).
-- **The watchdog outranks everything.** When it publishes a stop, nothing else can drive.
+- `patrolbot_safety_watchdog` evaluates at 10 Hz. Defaults: scan and odometry
+  0.5 s, battery 1 s, base state 0.75 s. Invalid hardware or voltage, voltage
+  **below** 23 V, faults or E-stop can assert a zero. Recent trusted
+  `/patrolbot/manual_sensors_ready` evidence can substitute for scan/odom
+  timestamps for 0.25 s, not battery or base health. Clearing reasons stops
+  renewal of the hold. It does not restore a lost owner.
+- The bridge suppresses ordinary motion during separation and restricts a
+  managed turn to authorized pure rotation. On ordinary input loss the **SBC**
+  commands stop after a gap over 750 ms. Disconnect additionally disables motors.
+  Departure has a separate watchdog (250 ms in the supplied profile).
+- A physical E-stop indication blocks enable and ordinary nonzero drive.
+  Software cannot reset the physical device. The July profile records both
+  stall bits during a press with motors already disabled. That observation
+  establishes neither electrical isolation nor a universal restart sequence.
+  Distinguish a physical inspection from clearing a software fault.
 
-The joystick's 0.5 s timeout sits just above the teleop receiver's 0.4 s watchdog, so once its
-final zero lands, manual ownership releases promptly without reviving a prior Nav2 goal.
+## Evidence and verification
 
-The dashboard channel is the same deadman shape at a lower priority: the Pi-side
-`patrolbot_web_bridge` publishes `input/teleop` only while the browser deadman is held and zeroes
-it within 0.3 s of the last frame. Like the joystick it can move the robot while localization is
-held, because `patrolbot_bridge` admits manual `DRIVE` on fresh deadman evidence; unlike the
-joystick it never outranks it.
+At the [paired revisions](../architecture/overview.md#source-revisions), inspect:
 
-## Collision monitor
+- Robot `hardware/patrolbot_hw_server/`: `protocol.cpp` (`classifyDrive`,
+  `bumperBlocksDrive`, `motorEnableAllowed`), `patrolbot_server.cpp`
+  (`startControl`, `updateControl`, client loop), `undock.cpp` and `undock_profile.conf`.
+- Robot `ros2_ws/src/patrolbot_bridge/patrolbot_bridge/`: `bridge_node.py`
+  (`_control_service_guarded`, `cmd_vel_callback`), `manual_active.py`,
+  `manual_undock.py`, `undock_turn.py`. Watchdog and input policies:
+  `ros2_ws/src/patrolbot_navigation/scripts/` (`safety_policy.py`,
+  `patrolbot_safety_watchdog.py`, `patrolbot_joy_teleop.py`).
+- Dashboard `server/app/commands/gates.py` and `ros2_ws/src/patrolbot_web_bridge/patrolbot_web_bridge/commands.py`
+  add request checks; they do not replace the robot predicates.
 
-The collision monitor sits between Nav2 and the mux, reading `/cmd_vel_smoothed` and publishing
-to `input/navi`. It only governs Nav2 motion; it does not filter joystick or teleop commands.
-
-It selects a polygon based on the **commanded velocity**, so protection follows the direction of
-travel:
-
-| Polygon | Source | `min_points` | Governs |
-|---|---|---|---|
-| `front_velocity_stop` | `/scan` | 8 | Forward and rotating motion |
-| `rear_velocity_stop` | `/sonar` | 1 | Reverse motion |
-
-Each polygon defines three velocity bands — `rotation_or_stopped` (±0.01 m/s), `forward`
-(0.01 to 0.26 m/s), and `reverse` (−0.26 to −0.01 m/s). The bands share their boundaries so
-selection is deterministic at the edges.
-
-The design lets a front-docked robot reverse away from the dock wall without disabling front
-safety: during reverse, the wall ahead falls outside the selected front zone, while rotation or
-forward motion immediately restores the full front envelope.
-
-### Settings that MUST NOT change
-
-`base_shift_correction` **MUST** remain `False`. With `True`, the collision monitor looks up
-`laser_frame` → `odom` at each scan's exact timestamp. After a bridge or SBC reconnect there is
-a brief TF gap, so a scan can arrive stamped earlier than the rebuilt TF cache, raising
-`tf2::BackwardExtrapolationException`. The collision monitor does not wrap this in a message
-filter, so the uncaught throw SIGABRTs the entire composed `nav2_container` — every Nav2 node
-dies at once. `False` uses the latest transform instead, which at this robot's 0.26 m/s top
-speed costs about 1 cm of motion per scan.
-
-`source_timeout` **MUST NOT** be zero for either source. Both automatic-motion sources are
-fail-closed: at ~20–25 Hz for `/scan` and ~5 Hz for `/sonar`, 0.5 s tolerates one missed sonar
-period but stops after roughly two to three missed samples.
-
-## Safety watchdog
-
-`patrolbot_safety_watchdog` runs at 10 Hz and claims the highest mux priority when any of its
-conditions trip. It is the layer that reacts to *missing* data rather than to obstacles.
-
-| Parameter | Value | Trips when |
-|---|---|---|
-| `scan_timeout` | 0.5 s | `/scan` goes stale |
-| `odom_timeout` | 0.5 s | `/odom` goes stale |
-| `base_state_timeout` | 0.75 s | SBC base state goes stale |
-| `battery_timeout` | 1.0 s | `/battery` goes stale |
-| `battery_stop_voltage` | 23.0 V | Battery falls to or below this |
-| `stop_on_estop` | `True` | E-stop is asserted |
-| `stop_on_faults` | `True` | The base reports a fault |
-
-Because the SBC is the source of `/scan`, `/odom`, `/battery`, and base state, losing the SBC
-link trips several of these at once. That is intended: the robot holds still through the
-highest-priority mux input until fresh data returns.
-
-!!! warning "Bumper enforcement is disabled"
-    `bumper_enforcement_enabled` is `False` in the deployed configuration. Bumper contact does
-    **not** stop the robot through this watchdog. Do not rely on bumpers as a protective layer.
-
-The costmap layer applies the same 0.5 s staleness rule independently
-(`expected_update_rate: 0.5` on the scan observation source), so a stale laser both stops the
-robot and prevents planning on an old obstacle snapshot. This duplication is deliberate defence
-in depth and **SHOULD NOT** be removed.
-
-## Velocity limits
-
-There are **two** velocity smoothers with different limits, and they bound different paths.
-Confusing them leads to wrong conclusions about how fast the robot can move.
-
-`velocity_smoother` sits inside the Nav2 path only, between the controller and the collision
-monitor:
-
-| Limit | Linear x | Angular z |
-|---|---|---|
-| Maximum velocity | 0.26 m/s | 1.0 rad/s |
-| Minimum velocity | −0.26 m/s | −1.0 rad/s |
-| Maximum acceleration | 2.5 m/s² | 3.2 rad/s² |
-| Maximum deceleration | −2.5 m/s² | −3.2 rad/s² |
-
-`teleop_velocity_smoother` is the final stage, downstream of the mux, so it bounds **every**
-source including the joystick:
-
-| Limit | Linear x | Angular z |
-|---|---|---|
-| Maximum velocity | 0.3 m/s | 0.7 rad/s |
-| Minimum velocity | −0.3 m/s | −0.7 rad/s |
-| Maximum acceleration | 1.0 m/s² | 1.5 rad/s² |
-| Maximum deceleration | −1.4 m/s² | −2.0 rad/s² |
-
-The effective limits are therefore the tighter of the two at each stage:
-
-- **Nav2 motion:** 0.26 m/s linear (capped upstream), 0.7 rad/s angular (capped downstream —
-  Nav2's own 1.0 rad/s is never reached).
-- **Manual motion:** 0.3 m/s linear and 0.7 rad/s angular, with the gentler teleop
-  acceleration profile.
-
-The robot is non-holonomic; the y axis is unused and its limits are zero.
-
-## Hardware E-stop
-
-The single hardware E-stop cuts motor power directly. It sits below every software layer on
-this page:
-
-- Software **cannot** override it.
-- Software **cannot** clear it.
-- Recovery requires a physical `PWR ON` action at the robot.
-- Motors additionally require an explicit enable afterwards. A `DRIVE` line cannot enable
-  motors — the robot does not silently return to a drivable state.
-
-The E-stop is the only layer that removes power rather than commanding zero velocity. Every
-other stop on this page leaves the motors energized and holding.
-
-## What this chain does not protect against
-
-- Obstacles outside the laser plane, for any Nav2 motion (see
-  [Limitations](../reference/limitations.md)).
-- Anything at all during direct manual driving, beyond the velocity limits — joystick commands
-  do not pass through the collision monitor.
-- Bumper contact, while `bumper_enforcement_enabled` is `False`.
-
-<!-- SPDX-License-Identifier: Apache-2.0 -->
+Runtime review needs correlated request IDs, competing publisher identities,
+effective limits, sensor ages, contact mappings, measured stopping distances,
+power observations and terminal outcomes across loss and reconnection.

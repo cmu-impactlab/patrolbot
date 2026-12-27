@@ -1,13 +1,13 @@
 ---
-title: Documentation Standards
-description: The standards PatrolBot documentation is written against — Diátaxis structure, REP-conformant technical content, RFC 2119 normative language, and the rule that the docs describe the deployed system and nothing else.
+title: Maintaining the documentation
+description: Map changes in both repositories to authoritative articles, preserve history and check the rendered site before release.
 ---
 
-# Documentation Standards
+# Maintaining the documentation { #documentation-standards }
 
-This page defines how PatrolBot documentation is written. It is the specification the docs
-are checked against; a page that violates a **MUST** here is a defect regardless of how well
-it reads.
+Start with the [change map](#change-map), then use the [review checklist](#review-checklist).
+The robot repository owns this integration guide. Dashboard behavior is defined
+by the corresponding dashboard implementation, schemas and tests.
 
 The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **SHOULD NOT**, and **MAY** in
 this document are to be interpreted as described in
@@ -15,43 +15,46 @@ this document are to be interpreted as described in
 [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174), when and only when they appear in all
 capitals.
 
-## The first rule: docs describe the deployed system
+## The first rule: identify the evidence { #the-first-rule-docs-describe-the-deployed-system }
 
-PatrolBot documentation describes **how the robot works as deployed**. It is not a status
-report, a plan, or a work log.
+Describe implementation against the [paired source revisions](../architecture/overview.md#source-revisions).
+Reserve deployment claims for verified installations. Keep manufacturer
+specifications, source defaults and dated measurements distinct. A configured
+limit is not a measured physical outcome.
 
-Documentation **MUST NOT** contain:
+For example, name the [profile checks](../reference/limitations.md#undocking-refuses-without-a-commissioned-hardware-profile)
+that can produce `HARDWARE_PROFILE_UNCOMMISSIONED`. Passing those checks
+does not measure switch geometry. State what still needs independent verification.
 
-| Excluded | Why |
-|---|---|
-| Audit identifiers (`PB-AUDIT-nnn`), audit findings, or links into `audits/` | Audit records track *work*. Docs describe *behavior*. A reader asking "what does the bridge publish?" is not served by a finding ID. |
-| Work-in-progress, planned features, or roadmap items | Anything unbuilt has no observable behavior to document. It dates the page the moment priorities move. |
-| "Not yet", "coming soon", "still open", "pending commissioning", "TODO" | These are status claims. They go stale silently and are the primary source of doc drift. |
-| Dates that mean "as of" (`updated 2026-07-23`, "live-audited") | A page that needs a freshness date is asserting something time-varying, which belongs in a record, not a reference. |
-| Remediation steps for known defects | If it is broken, either fix it or document the *behavior* the reader will observe. |
+Keep raw logs, deployment inventories, credentials, local workspaces, draft
+changes, review deliberations and internal work records outside `docs/`.
+An unlisted page still builds. Search exclusion is not access control.
 
-Documentation **MUST** state constraints as present-tense system behavior with no remediation
-attached. The distinction is not cosmetic:
+## Change map
 
-!!! failure "Not documentation — this is a work item"
-    Commission the undock hardware profile (`undock_profile.conf`). Until then a production
-    undock is refused. Unmeasured: `CHARGE 0` release timing, E-stop signal semantics.
-    Tracked in `audits/OPEN.md`.
+1. Compare both proposed revisions with the documented pair. Identify
+   the producer, consumer and effective launch or build selection in the
+   [repository map](../internals/repository-structure.md). A declaration
+   alone does not establish an active interface.
+2. Update the owner below first. Cite the defining path and symbol, plus a
+   pinned source link or focused test for non-obvious behavior. Check each
+   affected caller, failure path, example, diagram and package README.
+3. Update the paired revisions, checkout instructions and pinned links
+   together after reviewing the delta. Record actual command, environment,
+   date, result, skips and unresolved questions with the change.
 
-!!! success "Documentation — this is observable behavior"
-    An undock request is refused with `HARDWARE_PROFILE_UNCOMMISSIONED` unless
-    `undock_profile.conf` supplies a measured hardware profile. The profile is site-specific
-    and is not shipped with the image.
-
-Where the project's *status* is genuinely the question, the answer is the audit system
-described in the repository's contributor instructions — not this site. The two **MUST NOT**
-cross-reference each other.
-
-This is a structural constraint, not a stylistic preference. The audit records are a **local
-working copy**: their index and history files are not part of the published repository, and a
-reader of this site is not expected to have them. A link or path reference into that material
-is therefore a dangling reference by construction — it resolves for one person on one machine
-and for nobody else. The documentation **MUST** be complete and self-contained without it.
+| Change in source | Canonical article | Also check |
+|---|---|---|
+| SBC parser, formatter, capability or profile | [Wire protocol](../reference/wire-protocol.md) | [Devices](../devices/device-overview.md), Pi parser, [hardware server](../packages/patrolbot_hw_server.md) |
+| Sensor conversion, timing, calibration or TF | [Sensors](../devices/sensors.md), [hardware](../architecture/hardware-architecture.md) | [Data flow](../architecture/data-flow.md), controller flags and [limitations](../reference/limitations.md) |
+| Package installation, launch, plugin or remap | [Launch map](../ros2/launch-system.md) | [Package inventory](../packages/package-overview.md), [nodes](../ros2/nodes.md), [startup](../internals/startup-sequence.md) |
+| Interface type, name, frame or QoS | [Topics](../ros2/topics.md), [services](../ros2/services.md), [actions](../ros2/actions.md) | Generated types, both images, bridge conversion and UI |
+| Gate, watchdog, takeover, departure or reset | [Motion authorization](../safety/safety-chain.md) | [State transitions](../internals/state-machines.md), controls, refusals and [troubleshooting](../troubleshooting/symptoms.md) |
+| Parameter, contract, stored revision or startup override | [Configuration](../reference/configuration.md) | [ROS defaults](../ros2/parameters.md), [tuning](../advanced-tuning.md), consumers and parity |
+| Catalog, map selection or localization | [Floor maps](../deployment/floor-maps.md) | Both catalogs, geometry, hashes, [pose recovery](../internals/state-machines.md#localize-on-a-map) |
+| Dashboard API, WebSocket, roles, queue, storage or UI | [Dashboard integration](../deployment/remote-operation.md) | Dashboard schemas, mock, [first run](../getting-started/quickstart.md), persistence and rollback |
+| Dependencies, patches, build or CI | [Builds](../getting-started/building.md), [overlay](../deployment/docker.md) | [Offline kit](../getting-started/installation.md), [tests](../development/testing.md), patch consumers and retirement criteria |
+| Host, image, storage or release changes | [Deployment](../deployment/robot-deployment.md) | [Network](../deployment/network-setup.md), [rollback](../deployment/updates.md), [release evidence](release-process.md) |
 
 ## Structure: Diátaxis
 
@@ -83,10 +86,10 @@ description: How the SBC and Pi exchange telemetry and commands over a single TC
 ---
 ```
 
-- `title` **MUST** be present and **MUST** match the `nav:` entry in `mkdocs.yml`.
+- `title` **MUST** identify the topic. The menu may use a shorter label within its section.
 - `description` **MUST** be one sentence, **MUST** state what the page covers, and **MUST NOT**
   exceed roughly 200 characters. It is used for search and social previews.
-- The first heading **MUST** be a single `# H1` matching `title`.
+- Use a single `# H1` naming the same subject. Put dates and historical status where readers landing directly will see them.
 - Headings **MUST NOT** skip levels.
 
 Every file **SHOULD** carry an SPDX identifier as the last line:
@@ -125,8 +128,9 @@ does not:
     problems with TF during reconnects.
 
 !!! success "Normative"
-    `base_shift_correction` **MUST** remain `False`. A reconnect opens a TF gap that aborts
-    the Nav2 container when correction is enabled.
+    `base_shift_correction` **MUST** remain `False` for this profile. The
+    navigation YAML records a reconnect failure when scan timestamps predated
+    the rebuilt transform cache with correction enabled.
 
 Every load-bearing value **MUST** be documented with the failure it prevents, not merely its
 value. If the failure mode is unknown, the value **MUST NOT** be described as load-bearing.
@@ -142,9 +146,9 @@ value. If the failure mode is unknown, the value **MUST NOT** be described as lo
 
 - On-robot absolute paths **MUST** follow the layout the machine actually uses and **SHOULD**
   be introduced with the owning machine: "on the Pi, `/opt/patrolbot_ws`".
-- Paths that vary by site (home directories, mount points, backup roots) **MUST** be shown as
-  the deployed value with a note that it is site-local, per
-  [FHS](https://refspecs.linuxfoundation.org/fhs.shtml) conventions.
+- Paths that vary by site (home directories, mount points, backup roots)
+  **MUST** be identified as examples or source defaults. Keep private
+  inventories and deployment credentials outside the site.
 - Every command block **MUST** make clear which machine it runs on. Prefer a preceding
   sentence over a comment inside the block.
 - Command blocks **MUST** be copy-pasteable: no leading `$`, no interleaved output. Output, when
@@ -161,46 +165,50 @@ value. If the failure mode is unknown, the value **MUST NOT** be described as lo
 
 ## Section coverage
 
-The site **MUST** cover at minimum the following. Sections marked *new* do not exist yet and
-are required by this standard.
+Keep the following questions reachable from the developer navigation.
 
 | Section | Mode | Covers |
 |---|---|---|
-| Getting Started | Tutorial | Installation, building, quickstart |
+| Start Developing | Tutorial and how-to | Source ownership, installation, offline simulation, workspace, building |
 | Architecture | Explanation | Overview, software, hardware, SBC↔Pi communication, execution and data flow |
 | ROS 2 Reference | Reference | Nodes, topics, services, actions, parameters, launch system |
-| Devices | Reference | Sensors, actuators, controllers, interfaces |
-| Packages | Reference | Per-package pages for every package in `ros2_ws/src/` and the SBC server |
-| **Safety** *(new)* | Reference + Explanation | [Safety Chain](../safety/safety-chain.md): E-stop and recovery, mux priorities, collision monitor, watchdog, both velocity smoothers, the full command path from source to motor |
-| **Operations** *(new)* | How-to | Startup and shutdown, docking and charging, undocking, teleop, running a patrol, monitoring a live robot |
-| **Troubleshooting** *(new)* | How-to | Symptom → cause → resolution, organised by what the operator observes |
-| **Maintenance** *(new)* | How-to | Battery care, RTC, backup rotation policy, image and log rotation |
-| **Reference: Configuration** *(new)* | Reference | Every tunable in `nav2_params.yaml`, `mux.yaml`, `smoother.yaml`, and the undock profile — key, type, deployed value, and for load-bearing keys the failure prevented |
-| **Reference: Wire protocol** *(new)* | Reference | The SBC↔Pi TCP line grammar as a formal reference, extracted from the architecture narrative |
-| **Reference: Limitations** *(new)* | Reference | Permanent and behavioral constraints of the deployed system, stated as behavior. Replaces the former status-style gaps page. |
-| Development | How-to | Workspace setup, coding standards, testing, debugging, profiling |
+| Devices | Reference | Sensors, actuators, controllers, interfaces and [manuals](../reference/hardware-manuals.md) |
+| Packages | Reference | Build, package and process ownership, including the SBC server |
+| Safety | Reference + explanation | [Motion authorization](../safety/safety-chain.md), protective stops and recovery |
+| Operations | How-to | Commissioned operation, supervision and verified shutdown |
+| Troubleshooting | How-to | Symptom, failed boundary, evidence and recovery |
+| Maintenance | How-to | Battery, clock, backup, image and log retention |
+| Reference | Reference | Configuration ownership, wire grammar and implementation limits |
+| Development | How-to | Coding standards, testing, profiling and map changes |
 | Deployment | How-to | Robot deployment, Docker, network setup, remote operation, updates |
-| Internals | Explanation | Repository structure, component breakdown, startup sequence, state machines, legacy components |
+| Internals | Explanation | Component breakdown, startup sequence, state machines, legacy components |
 | Contributing | How-to | Contributing, pull requests, releases, this page |
 | Glossary, FAQ | Reference | Terms and recurring questions |
-| **Changelog** *(new)* | Reference | CalVer release history |
-
-Safety, Operations, and Troubleshooting are the significant additions. Today that material is
-scattered through `ros2/nodes.md`, `ros2/parameters.md`, and `development/debugging.md`, which
-means an operator has to read developer reference pages to find out how to stop the robot.
+| Changelog | Reference | CalVer release history |
 
 ## Versioning and history
 
-- The documentation and robot deployments use [CalVer](https://calver.org/) in `YYYY.MM` form
-  (for example `2026.08`). A release cut in the same month **MUST** add an incrementing
-  suffix: `2026.08.1`.
-- ROS package versions in `package.xml` follow their own upstream expectations and are **NOT**
-  governed by this rule.
-- `docs/changelog.md` **MUST** record each documentation release under its CalVer heading.
-  Entries describe what changed **in the system**, not what was worked on.
-- [Release Process](release-process.md) **MUST** describe cutting a CalVer release end to end:
-  tagging, the image and package metadata it stamps, and the changelog entry it produces. It
-  **MUST NOT** describe release readiness in terms of outstanding work.
+Use [CalVer](https://calver.org/) for documentation release entries
+(`YYYY.MM`, then `.1`, `.2` within a month). This convention does not set
+ROS package versions or prove deployment. Link [release evidence](release-process.md)
+and describe the reader-visible change in the [changelog](../changelog.md).
+
+For a design change, record the problem, decision, trade-off, affected
+source and superseding behavior in [architecture decisions](../architecture/decisions.md).
+Distinguish documented reasons from inference. Keep dated observations scoped
+to their conditions. Preserve old paths and heading IDs when consolidating.
+Replace an obsolete procedure with a labeled summary linking to the owner.
+Use `search: {exclude: true}` for historical compatibility pages; link them
+from the historical index or their topic.
+
+## Adding a technical reference
+
+Check the exact edition, publisher, revision, printed versus PDF numbering
+and relevant section. Add these to the [manuals bibliography](../reference/hardware-manuals.md),
+then link from the affected subsystem. Explain discrepancies with project
+defaults or measured results. Keep original files, checksums and permission
+records privately. Link to an authorized publisher; include a copy only
+with established redistribution rights for that edition.
 
 ## Commits
 
@@ -221,15 +229,24 @@ fix(docs): correct the laser frame roll value
 
 A documentation change is ready when all of the following hold.
 
-- [ ] Frontmatter has `title` and a one-sentence `description`; `title` matches `mkdocs.yml`.
+- [ ] Frontmatter has `title` and a one-sentence `description`; menu and heading identify the topic.
 - [ ] The page serves exactly one Diátaxis mode.
-- [ ] No audit IDs, status claims, roadmap items, or "as of" dates.
+- [ ] Source revisions, historical observations and installation evidence are distinct.
 - [ ] Units and frame names conform to REP-103 and REP-105; message types fully qualified.
 - [ ] Load-bearing values carry RFC 2119 keywords **and** the failure they prevent.
 - [ ] Every command block states its machine and is copy-pasteable.
 - [ ] Every diagram is Mermaid and is mirrored in prose.
 - [ ] Facts are stated once and linked, not duplicated.
-- [ ] `mkdocs build --strict` passes with no warnings.
+- [ ] [Build locally in strict mode](../development/workspace-setup.md#editing-this-documentation).
+      Compare previous and new article paths and heading IDs. Resolve every internal
+      link and fragment in generated HTML, including unlisted pages. Check pinned
+      targets against both Git trees and syntax-check shell examples.
+- [ ] In Chromium, follow the first run from home at desktop and phone widths.
+      Try search, menu navigation, code scrolling and Mermaid zoom. Verify historical
+      labels and inspect HTML, assets and search data for private details.
+- [ ] Check `git diff --check`, new files and scope. Obtain affected robot and
+      dashboard reviews and publication approval before the [Pages trigger](pull-request-process.md#merge-and-deploy).
+      On release compare the served artifact and key deep links with the approved build.
 - [ ] Commit message follows Conventional Commits.
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->

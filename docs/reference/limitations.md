@@ -1,12 +1,12 @@
 ---
 title: Limitations
-description: Constraints of the deployed PatrolBot system — what it refuses to do, what it cannot sense, and what stops working when a machine goes away.
+description: Limits of the selected source profile, its sensing and the evidence available after a failure.
 ---
 
 # Limitations
 
-This page records constraints of the system **as deployed**. Each entry describes behavior an
-operator or developer will actually observe. Nothing here is a defect report or a work item.
+These constraints apply to the [reviewed source profile](../architecture/overview.md#source-revisions).
+Installed settings, physical sensor coverage and stopping performance need separate evidence.
 
 The key words **MUST**, **MUST NOT**, and **SHOULD** are to be interpreted as described in
 [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
@@ -14,61 +14,64 @@ The key words **MUST**, **MUST NOT**, and **SHOULD** are to be interpreted as de
 ## The SBC is a single point of failure for all base data
 
 The SBC owns the Pioneer base and the SICK laser and is not a ROS node. Every piece of base
-data reaches ROS through one TCP socket, so when the SBC is unreachable the following go
-silent — no error, no stale-data fallback:
+measurement depends on the same TCP session. Distinguish lost measurements
+from messages that report a disconnected or invalid state:
 
 | Topic | Type | Source |
 |---|---|---|
 | `/odom` | `nav_msgs/msg/Odometry` | SBC `ODOM` lines |
 | `/scan` | `sensor_msgs/msg/LaserScan` | SBC `LASER` lines |
-| `/sonar`, `/battery` | `sensor_msgs/msg/Range`, `sensor_msgs/msg/BatteryState` | SBC `AUX` lines |
-| `/patrolbot/base_state`, `/patrolbot/dock_readiness` | PatrolBot interfaces | SBC state reporting |
+| `/sonar`, `/battery` | `sensor_msgs/msg/PointCloud2`, `sensor_msgs/msg/BatteryState` | SBC `AUX` lines |
+| `/patrolbot/base_state`, `/patrolbot/dock_readiness` | PatrolBot interfaces | Bridge and dock manager respectively; inspect validity and reason |
 
-The `odom` → `base_link` transform stops with them, so Nav2 cannot localize or plan. Nodes
-stay up and the container stays healthy; only the data stops. A silent `/odom` therefore means
-"check the link and the SBC", not "check Nav2".
+The bridge stops refreshing stale `odom → base_link`. Missing odometry can
+also reflect [sample rejection](../devices/sensors.md), not just a lost link.
 
-## Undocking refuses without a commissioned hardware profile
+## Departure profile checks { #undocking-refuses-without-a-commissioned-hardware-profile }
 
-Contact separation is an exclusive SBC-owned operation. An undock request is refused with
-`HARDWARE_PROFILE_UNCOMMISSIONED` unless `undock_profile.conf` supplies a measured hardware
-profile. The profile is site-specific — it encodes charge-release timing, E-stop signal
-semantics, rear-sonar indices and near-field floor, and the idle fault and stall flags behind
-`critical_fault_mask` — and is deliberately **not** shipped with the image. A robot moved to a
-new dock starts refusing again until its profile is remeasured.
+`UndockHardwareProfile::commissioned()` in `hardware/patrolbot_hw_server/undock.cpp`
+checks the bumper, rear sonar and E-stop validity flags, nonzero front and rear masks
+and a nonempty rear index list. **This is a configuration check.** It cannot
+measure switch geometry, validate fault masks or detect a different physical dock.
+The supplied `undock_profile.conf` is not evidence of the installed profile.
 
-This refusal is the designed behavior, not a failure state.
+Normal departure requires this predicate. The manager can refuse before sending
+a hardware goal. If the SBC reports `HARDWARE_PROFILE_UNCOMMISSIONED`, the
+manager maps that child failure to `PRECHECK_FAILED`. The bounded validation
+mode skips this specific predicate, still requires usable rear evidence and
+**can move the robot**. The controller-initiated path does not accept validation
+mode. See [managed departure](../internals/state-machines.md#managed-departure).
 
 ## Generic Nav2 docking is not wired
 
-The Nav2 `docking_server` is absent from the running graph. Its direct velocity path writes
-straight to the base and would bypass the priority mux and the safety chain, so PatrolBot uses
-its own guarded undock action instead.
+The standard navigation launch omits `docking_server`. The charging plugin
+and configuration do not make automatic docking available.
 
 Guarded `undock_turn` publishes to `/input/docking`, the priority-9 input to
 `nav_command_mux`. Its owned turn outranks normal path following and still passes through
 the collision monitor. Any additional producer **MUST** be reviewed against the
 [safety chain](../safety/safety-chain.md). Automatic dock-in remains parked and unlaunched.
 
-## Planning sees one horizontal plane; the rear is sonar-only
+## Planning and direction-dependent stop zones { #planning-sees-one-horizontal-plane-the-rear-is-sonar-only }
 
 Two different sensor sets protect the robot, and they do not cover the same things.
 
 | Protection | Source | Covers |
 |---|---|---|
-| Costmaps (global and local) | `/scan` only | Path planning and the inflation layer |
-| `front_velocity_stop` polygon | `/scan`, `min_points: 8` | Forward and rotating motion |
-| `rear_velocity_stop` polygon | `/sonar`, `min_points: 1` | Reverse motion |
+| Costmap obstacle layers | `/scan` only | Live planning observations, in addition to the global static map |
+| `front_velocity_stop` | `/scan`, `min_points: 8` | Full zone for forward motion and rotation; rearward zone in reverse |
+| `rear_velocity_stop` | `/sonar`, `min_points: 1` | Extended rear zone in reverse, central zone for rotation. The forward polygon lies outside expected rear sonar coverage; forward protection relies on the scan. |
 
 Consequences:
 
-- **Nav2 never plans around anything sonar sees.** Sonar is a collision-monitor source only, not
-  a costmap observation source. It can stop the robot; it cannot shape a path.
-- **Anything outside the laser plane is invisible to planning.** Low kerbs, cables, feet,
-  castors, and open drawers pass under it; table edges, shelf lips, and wall fixtures overhang
-  it. The costmaps will happily plan straight through all of them.
-- **Reverse protection is four sparse transducers.** `min_points: 1` means one credible echo
-  stops reverse motion — deliberately twitchy, because the alternative is not stopping. Sonar
+- **Sonar alone does not update the plan.** Collision Monitor can stop an automatic
+  command without adding an obstacle to either costmap. Manual commands join
+  downstream of the monitor.
+- **Live scans miss hazards outside the laser plane.** Low kerbs, cables and
+  projecting shelves can be absent from both the scan and the stored map.
+- **Rear coverage is sparse.** A reverse scan polygon does not make the
+  front scanner see behind the chassis. `min_points: 1` is a Collision Monitor threshold for
+  the active rear polygon, not a rule for [exclusive departure](../safety/safety-chain.md). Sonar
   cannot resolve narrow or sound-absorbing obstacles, so a clear rear polygon is not proof the
   path behind is clear.
 
@@ -76,31 +79,24 @@ PatrolBot **MUST NOT** be operated near low obstacles without a human watching.
 
 ## E-stop recovery is physical
 
-There is one hardware E-stop. It cuts motor power directly; software cannot override it, and
-software cannot clear it. Recovery requires a physical `PWR ON` action at the robot — no
-service call, topic, or dashboard control restores motor power. Motors additionally require an
-explicit enable after recovery; the robot does not silently return to a drivable state.
+Software cannot override the physical E-stop. Its status bit does not establish
+electrical isolation or the required physical restart procedure. Verify those
+on the installed base. Neither release nor enable grants ordinary drive.
 
 ## The SBC platform is end-of-life
 
-The SBC runs Ubuntu 16.04 on i686. It receives no security updates and cannot be brought to a
-supported release in place. Access is key-only with no root login, which limits exposure but
-does not change the platform's support status.
-
-Two consequences are visible in normal operation:
-
-- **The clock is wrong.** The SBC has no working RTC battery, so its clock does not survive a
-  cold boot. Timestamps in SBC logs **MUST NOT** be compared against Pi timestamps without
-  accounting for the offset.
-- **There is no graceful shutdown on power loss.** The serial-to-TCP topology does not expose
-  the base's power-fail signal to Linux, so the SBC cannot know it is losing power. Cutting
-  power is always an abrupt stop.
+The project describes a legacy Ubuntu 16.04 i686 target and historical clock
+loss across cold boots. Confirm the installed image and clock offset before
+correlating SBC logs with the Pi. The [wire protocol](wire-protocol.md)
+carries relative sample ages rather than trusting synchronized wall clocks.
+The server's client-loss handling cannot guarantee a controlled shutdown
+when power itself fails.
 
 ## `rosaria2` and the bridge are mutually exclusive
 
 The legacy `rosaria2` package publishes the same transforms and consumes the same velocity
 topics as `patrolbot_bridge`. Running both produces conflicting TF and duplicated velocity
-commands. Exactly one **MUST** be running; the deployed configuration uses the bridge.
+commands. The standard build selects the bridge and excludes the legacy driver.
 
 ## Raw LAN DDS is not access-controlled
 
